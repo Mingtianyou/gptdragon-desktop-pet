@@ -41,7 +41,7 @@ enum PetCharacter: Equatable {
     var title: String {
         switch self {
         case .dragon: return "龙娘"
-        case .jiyingying: return "季莹莹"
+        case .jiyingying: return AppEdition.isPublic ? "莹莹" : "季莹莹"
         case .bundledPack(let pack), .imported(let pack): return pack.title
         }
     }
@@ -1086,8 +1086,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSh
     private var settingsTab = 0
     private var previewCategory = AnimationPreviewCategory.idle
     private static let bundledCharacters: [PetCharacter] = {
-        if AppEdition.isPublic { return CharacterPack.bundledGlow().map { [.bundledPack($0)] } ?? [] }
-        return [.dragon, .jiyingying]
+        guard AppEdition.isPublic else { return [.dragon, .jiyingying] }
+        var characters: [PetCharacter] = []
+        if Bundle.main.url(forResource: "000", withExtension: "png", subdirectory: "Actions/jiyingying-idle") != nil {
+            characters.append(.jiyingying)
+        }
+        if let glow = CharacterPack.bundledGlow() { characters.append(.bundledPack(glow)) }
+        return characters
     }()
     private static let hiddenCharactersKey = "hiddenBundledCharactersV1"
     private var characterChoices: [PetCharacter] = []

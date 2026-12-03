@@ -2,13 +2,27 @@
 set -euo pipefail
 src="$(cd -- "$(dirname -- "$0")" && pwd)"
 public=0
+edition="${1:-}"
 compile_flags=()
-if [[ "${1:-}" == --public ]]; then
+if [[ "$edition" == --public || "$edition" == --public-glow ]]; then
     public=1
     compile_flags=(-D PERCH_PUBLIC_BUILD)
     shift
     if [[ "${GPTDRAGON_LOCAL_SIGNING:-}" == 1 || "${GPTDRAGON_PERMISSION_HOOK:-}" == 1 ]]; then
         printf '%s\n' '公开构建请使用独立应用标识和公开构建资源。' >&2
+        exit 1
+    fi
+fi
+if [[ "$edition" == --public ]]; then
+    yingying_archive="${2:-"$src/../Perch-Yingying-assets.zip"}"
+    if [[ ! -f "$yingying_archive" ]]; then
+        printf '%s\n' '请下载 Perch-Yingying-assets.zip 并把路径作为输出目录后的参数传入。' >&2
+        exit 1
+    fi
+    expected_hash="$(< "$src/PublicArtwork/yingying.sha256")"
+    actual_hash="$(/usr/bin/shasum -a 256 < "$yingying_archive" | /usr/bin/awk '{print $1}')"
+    if [[ "$actual_hash" != "$expected_hash" ]]; then
+        printf '%s\n' '莹莹素材包校验失败，请重新下载这一版本的素材包。' >&2
         exit 1
     fi
 fi
@@ -50,6 +64,12 @@ if [[ "$public" == 1 ]]; then
     mv "$artwork/AppIcon.icns" "$bundle/Resources/AppIcon.icns"
     mv "$artwork/PerchGlow" "$bundle/Resources/PerchGlow"
     cp "$src/PublicArtwork/LICENSE" "$bundle/Resources/LICENSE.txt"
+    if [[ "$edition" == --public ]]; then
+        /usr/bin/ditto -x -k "$yingying_archive" "$artwork"
+        mv -f "$artwork/YingyingArtwork/AppIcon.icns" "$bundle/Resources/AppIcon.icns"
+        mv "$artwork/YingyingArtwork/Actions" "$bundle/Resources/Actions"
+        cp "$src/PublicArtwork/Yingying-NOTICE.md" "$bundle/Resources/Yingying-NOTICE.md"
+    fi
 else
     mkdir "$bundle/Resources/Rows"
     assets="$src"
@@ -82,6 +102,9 @@ if [[ "$public" == 1 ]]; then
     /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.codex.perch' "$bundle/Info.plist"
     /usr/libexec/PlistBuddy -c 'Add :PerchPublicBuild bool true' "$bundle/Info.plist"
     /usr/libexec/PlistBuddy -c 'Add :GPTDragonNativeApprovalTrial bool true' "$bundle/Info.plist"
+    if [[ "$edition" == --public ]]; then
+        /usr/libexec/PlistBuddy -c 'Add :PerchBundledYingying bool true' "$bundle/Info.plist"
+    fi
 elif [[ "${GPTDRAGON_NATIVE_APPROVAL_TRIAL:-}" == 1 ]]; then
     /usr/libexec/PlistBuddy -c 'Add :GPTDragonNativeApprovalTrial bool true' "$bundle/Info.plist"
     /usr/libexec/PlistBuddy -c 'Set :CFBundleIdentifier local.codex.gptdragon.nativeapprovaltrial' "$bundle/Info.plist"

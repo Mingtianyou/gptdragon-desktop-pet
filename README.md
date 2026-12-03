@@ -1,18 +1,20 @@
 # Perch for macOS
 
-Perch 是一只驻留桌面的助手。它能显示 Codex 的任务状态，提醒审批和提问，查看额度，控制 Apple Music，以及暂存文件。公开源码版内置原创小光团，也支持导入角色包。
+Perch 是一只驻留桌面的助手。它能显示 Codex 的任务状态，提醒审批和提问，查看额度，控制 Apple Music，以及暂存文件。公开版默认使用莹莹和她的应用图标。可以切换到原创小光团，也可以导入角色包。
 
 ## 从源码构建
 
-用 Apple 芯片 Mac 和带 macOS 26 SDK 或更新 SDK 的 Xcode 命令行工具构建。
+用 Apple 芯片 Mac 和带 macOS 26 SDK 或更新 SDK 的 Xcode 命令行工具构建。下载[莹莹素材包](https://github.com/Mingtianyou/gptdragon-desktop-pet/releases/download/v0.9.53/Perch-Yingying-assets.zip)，将 ZIP 放在源码根目录。构建时会自动校验包的 SHA-256。
 
 ```bash
-bash macos/build.sh --public ./build
+bash macos/build.sh --public ./build ./Perch-Yingying-assets.zip
 python3 tools/verify-public.py ./build/Perch.app
 bash tools/test.sh
 ```
 
 构建成功后，在访达中打开 `build/Perch.app`。应用以 macOS 13 为最低部署目标，macOS 26 及更新版本使用系统液态玻璃。首次安装体验仍由所在 Mac 的系统安全策略决定。
+
+用 `bash macos/build.sh --public-glow ./build` 可仅靠源码构建内置原创小光团的版本。
 
 ## 连接和授权
 
@@ -22,10 +24,10 @@ bash tools/test.sh
 
 ## 角色与隐私
 
-- 内置小光团的图像都在构建时由公开源码生成。角色导入格式见[角色包教程](macos/Perch-角色包导入教程.md)。请使用你有权使用的素材。
+- 内置小光团的图像都在构建时由公开源码生成。请使用你有权使用的角色素材。[角色包教程](macos/Perch-角色包导入教程.md)
 - 公开版使用独立的本机应用设置、角色目录和文件暂存目录。DeepSeek 密钥存于当前 Mac 的钥匙串。使用 DeepSeek 聊天或余额功能会向该服务发送相应请求。
 - 更新检查访问本项目的 GitHub Releases，并在用户选择下载时校验长度和 SHA-256。其他助手的登录由各自应用管理。
 
 ## 许可
 
-应用源码、原创小光团和随包提示音适用 [MIT 许可](LICENSE)。第三方产品名称用于说明联动对象。
+应用源码、原创小光团和随包提示音适用 MIT 许可。莹莹的图标和动画依各自的授权条款使用。第三方产品名称用于说明联动对象。[MIT 许可](LICENSE) · [莹莹素材说明](macos/PublicArtwork/Yingying-NOTICE.md)
