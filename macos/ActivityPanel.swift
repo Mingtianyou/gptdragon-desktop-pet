@@ -26,21 +26,41 @@ enum ProviderIcon {
 
 final class ActivityPanel: NSViewController {
     enum Page { case activity, native }
+    private final class InboxDocument: NSView { override var isFlipped: Bool { true } }
     let page: Page
     private let outer = NSStackView()
     private let body = NSStackView()
     private let fileBody = NSStackView()
+    private let approvalNotice = caption("")
+    private let inboxButton = NSButton()
+    private let inboxBody = NSStackView()
+    private let inboxTabs = NSSegmentedControl(labels: ["待处理", "刚完成"], trackingMode: .selectOne, target: nil, action: nil)
+    private let inboxScroll = NSScrollView()
+    private let inboxDocument = InboxDocument()
+    private var inboxHeight: NSLayoutConstraint?
+    private var pendingReminders: [PendingTaskReminder] = []
+    private var finishedReminders: [FinishedTaskReminder] = []
+    private var inboxExpanded = false
     private let width: CGFloat = 328
+    private var naturalSize: NSSize { NSSize(width: width, height: ceil(outer.fittingSize.height) + 28) }
     private var files: [URL] = []
     private var fileGroups: [RecentChatFiles] = []
     private var openFileGroups = Set<String>()
     private var filesRequest: UUID?
+    private var currentChats: [ChatActivity] = []
+    private var handoffForm: TaskHandoffForm?
+    private var handoffReturnsToFiles = false
+    var handoffSavePanelOpen: Bool { handoffForm?.showingSavePanel == true }
     var didChooseChat: ((String) -> Void)?
     var didOpenCodex: (() -> Void)?
     var didSwitchToDraft: (() -> Void)?
     var didOpenApprovals: ((NSView) -> Void)?
+    var didChoosePending: ((PendingTaskReminder.ID) -> Void)?
+    var didSnoozePending: ((PendingTaskReminder.ID) -> Void)?
+    var taskActions: ((String) -> NSMenu?)?
     var didRequestFiles: ((UUID) -> Void)?
-    var didResize: (() -> Void)?
+    var didRequestHandoffFiles: ((String, UUID) -> Void)?
+    var didResize: ((Bool) -> Void)?
 
     init(_ page: Page) {
         self.page = page
@@ -82,9 +102,17 @@ final class ActivityPanel: NSViewController {
             documents.isBordered = false
             documents.toolTip = "最近文件"
             documents.setAccessibilityLabel("最近文件")
-            let header = NSStackView(views: [heading, NSView(), documents, review, button])
+            let handoff = NSButton(image: NSImage(systemSymbolName: "archivebox", accessibilityDescription: "生成交接包") ?? NSImage(),
+                                   target: self, action: #selector(chooseHandoffChat(_:)))
+            handoff.isBordered = false
+            handoff.toolTip = "生成交接包"
+            handoff.setAccessibilityLabel("生成交接包")
+            let header = NSStackView(views: [heading, NSView(), documents, handoff, review, button])
             header.spacing = 6
             add(header)
+            approvalNotice.isHidden = true
+            add(approvalNotice)
+            configureInbox()
         } else { add(heading) }
         body.orientation = .vertical
         body.alignment = .leading
@@ -103,6 +131,7 @@ final class ActivityPanel: NSViewController {
             addLine("默认按 ⌥ 空格可打开原版 Mini。")
             add(NSButton(title: "打开 Codex", target: self, action: #selector(openCodex)))
         }
+        preferredContentSize = naturalSize
     }
 
     private func add(_ child: NSView, to stack: NSStackView? = nil) {
@@ -113,31 +142,255 @@ final class ActivityPanel: NSViewController {
 
     private func addLine(_ title: String, to stack: NSStackView? = nil) { add(caption(title), to: stack) }
 
-    func update(_ chats: [ChatActivity], note: String) {
+    @discardableResult
+    func setApprovalNotice(_ message: String?) -> Bool {
+        let value = message ?? ""
+        guard page == .activity, approvalNotice.stringValue != value else { return false }
+        approvalNotice.stringValue = value
+        approvalNotice.isHidden = value.isEmpty || body.isHidden
+        preferredContentSize = naturalSize
+        return true
+    }
+
+    func update(_ chats: [ChatActivity], note: String, companionTasks: [CompanionTask] = []) {
         guard page == .activity else { return }
         _ = view
+        currentChats = Array(chats.prefix(7))
         for child in body.arrangedSubviews { body.removeArrangedSubview(child); child.removeFromSuperview() }
         addLine(note, to: body)
-        for chat in chats.prefix(7) {
+        for task in companionTasks.prefix(4) {
+            let row = ProcessCapsule(frame: .zero)
+            row.pillBackground = true
+            row.set(title: task.title, phase: task.phase, symbol: task.agent.symbol, extra: 0)
+            row.setProviderIcon(task.agent.icon)
+            row.onOpen = { [weak self] in self?.didChooseChat?(task.id) }
+            row.heightAnchor.constraint(equalToConstant: 38).isActive = true
+            add(row, to: body)
+        }
+        for chat in currentChats.prefix(max(0, 7 - companionTasks.prefix(4).count)) {
             let status = chat.turn?.status
             let phase = status == .inProgress ? (chat.stage?.label ?? "思考中") : (status?.label ?? "最近对话")
             let row = ProcessCapsule(frame: .zero)
             row.pillBackground = true
             row.set(title: chat.title, phase: phase, symbol: status?.symbol ?? "bubble.left", extra: 0)
             row.onOpen = { [weak self] in self?.didChooseChat?(chat.id) }
+            if status == .inProgress { row.contextMenu = { [weak self] in self?.taskActions?(chat.id) } }
             row.heightAnchor.constraint(equalToConstant: 38).isActive = true
             add(row, to: body)
         }
-        preferredContentSize = view.fittingSize
+        preferredContentSize = naturalSize
+    }
+
+    private func configureInbox() {
+        inboxButton.target = self
+        inboxButton.action = #selector(toggleInbox)
+        inboxButton.isBordered = false
+        inboxButton.imagePosition = .imageLeading
+        inboxButton.alignment = .left
+        inboxButton.font = GlassMetrics.control
+        add(inboxButton)
+        inboxBody.orientation = .vertical
+        inboxBody.alignment = .leading
+        inboxBody.spacing = 6
+        inboxTabs.selectedSegment = 0
+        inboxTabs.controlSize = .small
+        inboxTabs.target = self
+        inboxTabs.action = #selector(changeInboxTab)
+        add(inboxTabs, to: inboxBody)
+        inboxScroll.drawsBackground = false
+        inboxScroll.hasVerticalScroller = true
+        inboxScroll.autohidesScrollers = true
+        inboxScroll.scrollerStyle = .overlay
+        inboxScroll.documentView = inboxDocument
+        add(inboxScroll, to: inboxBody)
+        let height = inboxScroll.heightAnchor.constraint(equalToConstant: 31)
+        height.isActive = true
+        inboxHeight = height
+        syncInboxVisibility()
+        updateInboxButton()
+    }
+
+    func updateInbox(pending: [PendingTaskReminder], finished: [FinishedTaskReminder]) {
+        guard page == .activity, pending != pendingReminders || finished != finishedReminders else { return }
+        pendingReminders = pending
+        finishedReminders = finished
+        updateInboxButton()
+        if inboxExpanded { renderInbox(resetScroll: false) }
+    }
+
+    private func updateInboxButton() {
+        let count = pendingReminders.count
+        let label = count == 0 ? "任务提醒" : "任务提醒 · \(count) 项待处理"
+        inboxButton.title = label
+        inboxButton.image = GlassMetrics.symbol(inboxExpanded ? "chevron.down" : "chevron.right", size: 9)
+        inboxButton.setAccessibilityLabel(label + (inboxExpanded ? "，已展开" : "，已收起"))
+    }
+
+    private func syncInboxVisibility() {
+        inboxButton.isHidden = body.isHidden
+        let attached = outer.arrangedSubviews.contains(inboxBody)
+        if inboxExpanded && !body.isHidden {
+            guard !attached, let index = outer.arrangedSubviews.firstIndex(of: inboxButton) else { return }
+            outer.insertArrangedSubview(inboxBody, at: index + 1)
+            inboxBody.widthAnchor.constraint(equalTo: outer.widthAnchor).isActive = true
+        } else if attached {
+            outer.removeArrangedSubview(inboxBody)
+            inboxBody.removeFromSuperview()
+        }
+    }
+
+    @objc private func toggleInbox() {
+        inboxExpanded.toggle()
+        if inboxExpanded {
+            inboxTabs.selectedSegment = pendingReminders.isEmpty ? 1 : 0
+            renderInbox(resetScroll: true)
+        }
+        updateInboxButton()
+        syncInboxVisibility()
+        if inboxExpanded && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            inboxBody.wantsLayer = true
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0.2
+            fade.toValue = 1
+            fade.duration = 0.17
+            inboxBody.layer?.add(fade, forKey: "inboxReveal")
+        }
+        resizeActivity(animated: true)
+    }
+
+    @objc private func snoozeInboxItem(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? PendingTaskReminder.ID { didSnoozePending?(id) }
+    }
+
+    @objc private func changeInboxTab() { renderInbox(resetScroll: true) }
+
+    private func renderInbox(resetScroll: Bool) {
+        let pending = inboxTabs.selectedSegment == 0
+        let size = pending ? pendingReminders.count : finishedReminders.count
+        let rowHeight: CGFloat = 42
+        let contentHeight = size == 0 ? 31 : rowHeight * CGFloat(size)
+        let viewportHeight = min(contentHeight, 3 * rowHeight)
+        let scrollChanged = inboxHeight?.constant != viewportHeight
+        let offset = resetScroll ? 0 : inboxScroll.contentView.bounds.minY
+        inboxDocument.subviews.forEach { $0.removeFromSuperview() }
+        inboxDocument.frame = NSRect(x: 0, y: 0, width: width - 28, height: contentHeight)
+        inboxHeight?.constant = viewportHeight
+        if size == 0 {
+            let note = caption(pending ? "没有待处理的审批或提问" : "暂无刚完成的任务", size: 11)
+            note.frame = NSRect(x: 7, y: 7, width: width - 42, height: 17)
+            inboxDocument.addSubview(note)
+        }
+        for index in 0..<size {
+            let row = ProcessCapsule(frame: NSRect(x: 0, y: CGFloat(index) * rowHeight,
+                                                   width: width - 31, height: 38))
+            row.autoresizingMask = [.width]
+            row.pillBackground = true
+            if pending {
+                let reminder = pendingReminders[index]
+                let phase = reminder.remindAt.map { "稍后提醒 · " + $0.formatted(date: .omitted, time: .shortened) }
+                    ?? (reminder.unconfirmed ? "待确认 · 打开 Codex" : reminder.reason)
+                row.set(title: reminder.title, phase: phase,
+                        symbol: reminder.id.question ? "questionmark.circle" : "checkmark.shield", extra: 0)
+                row.onOpen = { [weak self] in self?.didChoosePending?(reminder.id) }
+                if !reminder.unconfirmed {
+                    row.contextMenu = { [weak self] in
+                        let menu = NSMenu()
+                        let snooze = menu.addItem(withTitle: "10 分钟后提醒", action: #selector(ActivityPanel.snoozeInboxItem(_:)), keyEquivalent: "")
+                        snooze.target = self
+                        snooze.representedObject = reminder.id
+                        return menu
+                    }
+                }
+            } else {
+                let reminder = finishedReminders[index]
+                row.set(title: reminder.title, phase: "已完成 · " + reminder.finishedAt.formatted(date: .omitted, time: .shortened),
+                        symbol: "checkmark.circle", extra: 0)
+                row.setResultFiles(reminder.files)
+                row.onOpen = { [weak self] in self?.didChooseChat?(reminder.chatID) }
+            }
+            inboxDocument.addSubview(row)
+        }
+        inboxScroll.contentView.scroll(to: NSPoint(x: 0, y: min(max(0, offset), max(0, contentHeight - viewportHeight))))
+        inboxScroll.reflectScrolledClipView(inboxScroll.contentView)
+        if scrollChanged && outer.arrangedSubviews.contains(inboxBody) { resizeActivity(animated: true) }
     }
 
     @objc private func openCodex() { didOpenCodex?() }
     @objc private func newDraft() { didSwitchToDraft?() }
     @objc private func openApprovals(_ sender: NSButton) { didOpenApprovals?(sender) }
 
+    @objc private func chooseHandoffChat(_ sender: NSButton) {
+        let menu = NSMenu()
+        for chat in currentChats {
+            let item = menu.addItem(withTitle: chat.title, action: #selector(startChatHandoff(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = chat.id
+        }
+        if currentChats.isEmpty { menu.addItem(withTitle: "暂无最近对话", action: nil, keyEquivalent: "") }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.minY - 2), in: sender)
+    }
+
+    @objc private func startChatHandoff(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let chat = currentChats.first(where: { $0.id == id }) else { return }
+        startHandoff(id: id, title: chat.title, files: [])
+    }
+
+    @objc private func startGroupHandoff(_ sender: NSButton) {
+        guard fileGroups.indices.contains(sender.tag) else { return }
+        let group = fileGroups[sender.tag]
+        startHandoff(id: group.id, title: group.title, files: group.files)
+    }
+
+    private func startHandoff(id: String, title: String, files: [URL]) {
+        endHandoff()
+        handoffReturnsToFiles = !fileBody.isHidden
+        let chat = currentChats.first { $0.id == id }
+        let progress: String
+        if let chat, let turn = chat.turn {
+            progress = turn.status == .inProgress ? chat.activePhase : turn.status.label
+        } else { progress = "" }
+        let form = TaskHandoffForm(title: title, initialProgress: progress, files: files)
+        body.isHidden = true
+        syncInboxVisibility()
+        fileBody.isHidden = true
+        approvalNotice.isHidden = true
+        handoffForm = form
+        add(form)
+        form.dismiss = { [weak self] in self?.endHandoff() }
+        form.sizeChanged = { [weak self] in self?.resizeActivity() }
+        resizeActivity()
+        didRequestHandoffFiles?(id, form.request)
+    }
+
+    func receiveHandoffFiles(_ files: [URL], request: UUID) {
+        guard let handoffForm, handoffForm.request == request else { return }
+        handoffForm.setFiles(files)
+    }
+
+    private func endHandoff() {
+        guard let form = handoffForm else { return }
+        outer.removeArrangedSubview(form)
+        form.removeFromSuperview()
+        handoffForm = nil
+        body.isHidden = handoffReturnsToFiles
+        syncInboxVisibility()
+        fileBody.isHidden = !handoffReturnsToFiles
+        approvalNotice.isHidden = body.isHidden || approvalNotice.stringValue.isEmpty
+        resizeActivity()
+    }
+
+    private func resizeActivity(animated: Bool = false) {
+        preferredContentSize = naturalSize
+        didResize?(animated)
+    }
+
     @objc private func toggleFiles(_ sender: NSButton) {
+        endHandoff()
         fileBody.isHidden.toggle()
         body.isHidden = !fileBody.isHidden
+        syncInboxVisibility()
+        approvalNotice.isHidden = body.isHidden || approvalNotice.stringValue.isEmpty
         let showingFiles = !fileBody.isHidden
         let label = showingFiles ? "返回活动列表" : "最近文件"
         sender.image = NSImage(systemSymbolName: showingFiles ? "folder.fill" : "folder", accessibilityDescription: label)
@@ -149,8 +402,8 @@ final class ActivityPanel: NSViewController {
             renderFiles(nil)
             didRequestFiles?(filesRequest)
         } else {
-            preferredContentSize = view.fittingSize
-            didResize?()
+            preferredContentSize = naturalSize
+            didResize?(false)
         }
     }
 
@@ -187,7 +440,18 @@ final class ActivityPanel: NSViewController {
             appIcon.contentTintColor = .labelColor
             appIcon.widthAnchor.constraint(equalToConstant: 15).isActive = true
             appIcon.heightAnchor.constraint(equalToConstant: 15).isActive = true
-            add(NSStackView(views: [disclosure, appIcon, button]), to: fileBody)
+            button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let groupRow = NSStackView(views: [disclosure, appIcon, button])
+            if isOpen {
+                let label = "打包 " + group.title
+                let pack = NSButton(image: NSImage(systemSymbolName: "archivebox", accessibilityDescription: label) ?? NSImage(),
+                                    target: self, action: #selector(startGroupHandoff(_:)))
+                pack.isBordered = false
+                pack.toolTip = "生成交接包"
+                pack.tag = groupIndex
+                groupRow.addArrangedSubview(pack)
+            }
+            add(groupRow, to: fileBody)
             guard isOpen else { continue }
             for url in group.files {
                 let index = files.count
@@ -218,8 +482,8 @@ final class ActivityPanel: NSViewController {
                 add(NSStackView(views: [indent, row]), to: fileBody)
             }
         }
-        preferredContentSize = view.fittingSize
-        didResize?()
+        preferredContentSize = naturalSize
+        didResize?(false)
     }
 
     @objc private func openFile(_ sender: NSButton) {
@@ -265,11 +529,18 @@ final class InlineComposer: NSView, NSTextViewDelegate {
     var acceptsClicks = false
     override func hitTest(_ point: NSPoint) -> NSView? { acceptsClicks ? super.hitTest(point) : nil }
 
-    func restoreDraft(_ text: String) {
+    func restoreDraft(_ text: String, selection: NSRange? = nil) {
         if editor.string != text {
             editor.string = text
             editor.needsDisplay = true
             sync()
+        }
+        if let selection {
+            let length = text.utf16.count
+            let start = min(length, selection.location)
+            let range = NSRange(location: start, length: min(selection.length, length - start))
+            editor.setSelectedRange(range)
+            editor.scrollRangeToVisible(range)
         }
     }
 
@@ -375,21 +646,6 @@ final class InlineComposer: NSView, NSTextViewDelegate {
     @objc private func cancel() { didCancel?() }
 }
 
-final class HoverRegion: NSView {
-    var didEnter: (() -> Void)?
-    var didExit: (() -> Void)?
-    private var tracking: NSTrackingArea?
-    override func updateTrackingAreas() {
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
-        addTrackingArea(area)
-        tracking = area
-        super.updateTrackingAreas()
-    }
-    override func mouseEntered(with event: NSEvent) { didEnter?() }
-    override func mouseExited(with event: NSEvent) { didExit?() }
-}
-
 // The visible rim behind the main capsule remains clickable.
 final class TaskStackBack: NSView {
     var onClick: (() -> Void)?
@@ -400,26 +656,49 @@ final class TaskStackBack: NSView {
 }
 
 final class ProcessCapsule: NSView {
+    private final class SurfaceButton: NSButton {
+        var contextMenu: (() -> NSMenu?)?
+        override func menu(for event: NSEvent) -> NSMenu? { contextMenu?() ?? super.menu(for: event) }
+    }
+    private let completionLight = NSView()
     private let icon = NSImageView()
     private let name = NSTextField(labelWithString: "")
     private let detail = NSTextField(labelWithString: "")
     private let completionQuota = NSTextField(labelWithString: "")
+    private let fileButton = NSButton()
     private let count = NSButton()
-    private let button = NSButton()
+    private let button = SurfaceButton()
     var onOpen: (() -> Void)?
     var onShowTasks: (() -> Void)?
+    var contextMenu: (() -> NSMenu?)?
     var pillBackground = false
     private var current: [String] = []
     private var completed = false
+    private var completionFiles: [URL] = []
 
     override init(frame: NSRect) {
         super.init(frame: frame)
+        completionLight.wantsLayer = true
+        completionLight.layer?.cornerRadius = 15
+        completionLight.layer?.cornerCurve = .continuous
+        completionLight.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.18).cgColor
+        completionLight.layer?.opacity = 0
+        addSubview(completionLight)
         button.isBordered = false
         button.title = ""
         button.target = self
         button.action = #selector(open)
+        button.contextMenu = { [weak self] in self?.contextMenu?() }
         addSubview(button)
-        for item in [icon, name, detail, completionQuota, count] { addSubview(item) }
+        for item in [icon, name, detail, completionQuota, count, fileButton] { addSubview(item) }
+        fileButton.isBordered = false
+        fileButton.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        fileButton.target = self
+        fileButton.action = #selector(showCompletionFiles)
+        fileButton.setAccessibilityLabel("本次任务文件")
+        fileButton.toolTip = "本次任务文件"
+        fileButton.isHidden = true
         completionQuota.font = .systemFont(ofSize: 10, weight: .medium)
         completionQuota.textColor = .secondaryLabelColor
         completionQuota.lineBreakMode = .byTruncatingTail
@@ -455,14 +734,15 @@ final class ProcessCapsule: NSView {
         button.toolTip = title + " · " + phase
         needsLayout = true
     }
-    func setProviderIcon(_ image: NSImage?) {
-        guard !completed else { return }
+    func setProviderIcon(_ image: NSImage?, includingCompletion: Bool = false) {
+        guard !completed || includingCompletion else { return }
         guard let image else { return }
         if icon.image !== image { icon.image = image }
         icon.contentTintColor = .labelColor
     }
-    func setCompletion(_ value: Bool, quota: String?) {
+    func setCompletion(_ value: Bool, quota: String?, files: [URL] = []) {
         completed = value
+        setResultFiles(value ? files : [])
         completionQuota.stringValue = quota ?? ""
         button.setAccessibilityValue(value ? quota : nil)
         completionQuota.isHidden = !value || quota == nil
@@ -475,9 +755,25 @@ final class ProcessCapsule: NSView {
         needsDisplay = true
         needsLayout = true
     }
+    func setResultFiles(_ files: [URL]) {
+        completionFiles = files
+        fileButton.isHidden = files.isEmpty
+        needsLayout = true
+    }
+    func flashCompletion() {
+        let light = CAKeyframeAnimation(keyPath: "opacity")
+        light.values = [0, 1, 0]
+        light.keyTimes = [0, 0.28, 1]
+        light.duration = 0.53
+        light.timingFunctions = [CAMediaTimingFunction(name: .easeOut), CAMediaTimingFunction(name: .easeInEaseOut)]
+        completionLight.layer?.add(light, forKey: "completionLight")
+    }
+    override func menu(for event: NSEvent) -> NSMenu? { contextMenu?() ?? super.menu(for: event) }
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
-        return hit === count && onShowTasks != nil ? count : button
+        if hit === fileButton { return fileButton }
+        if hit === count, onShowTasks != nil { return count }
+        return button
     }
     override func draw(_ dirtyRect: NSRect) {
         guard pillBackground || completed else { return }
@@ -490,24 +786,121 @@ final class ProcessCapsule: NSView {
     }
     override func layout() {
         super.layout()
+        completionLight.frame = bounds.insetBy(dx: 0.5, dy: 0.5)
         button.frame = bounds
         icon.frame = NSRect(x: 10, y: (bounds.height - 16) / 2, width: 16, height: 16)
-        let trailing: CGFloat = count.title.isEmpty ? 10 : 30
-        name.frame = NSRect(x: 34, y: bounds.height - 18, width: bounds.width - 34 - trailing, height: 15)
-        detail.frame = NSRect(x: 34, y: completed ? 21 : 6, width: bounds.width - 34 - trailing, height: 14)
-        completionQuota.frame = NSRect(x: 34, y: 5, width: bounds.width - 44, height: 13)
-        count.frame = NSRect(x: bounds.width - 31, y: 5, width: 27, height: 28)
+        let hasFiles = !fileButton.isHidden
+        let trailing: CGFloat = hasFiles ? 32 : (count.isHidden ? 10 : 30)
+        let textWidth = bounds.width - 34 - trailing
+        name.frame = NSRect(x: 34, y: bounds.height - 18, width: textWidth, height: 15)
+        detail.frame = NSRect(x: 34, y: completed ? 21 : 6, width: textWidth, height: 14)
+        completionQuota.frame = NSRect(x: 34, y: 5, width: hasFiles ? textWidth : bounds.width - 44, height: 13)
+        count.frame = NSRect(x: bounds.width - 31, y: hasFiles ? bounds.height - 25 : 5, width: 27, height: hasFiles ? 21 : 28)
+        fileButton.frame = NSRect(x: bounds.width - 32, y: count.isHidden ? (bounds.height - 24) / 2 : 4, width: 28, height: 24)
     }
     @objc private func open() { onOpen?() }
     @objc private func showTasks() { onShowTasks?() }
+
+    @objc private func showCompletionFiles() {
+        let menu = NSMenu()
+        for url in completionFiles where FileManager.default.fileExists(atPath: url.path) {
+            let item = NSMenuItem(title: url.lastPathComponent, action: #selector(openCompletionFile(_:)), keyEquivalent: "")
+            item.image = NSImage(systemSymbolName: "doc", accessibilityDescription: nil)
+            item.target = self
+            item.representedObject = url
+            menu.addItem(item)
+        }
+        guard menu.numberOfItems > 0 else {
+            fileButton.isHidden = true
+            needsLayout = true
+            return
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: fileButton.frame.minX, y: fileButton.frame.minY), in: self)
+    }
+
+    @objc private func openCompletionFile(_ item: NSMenuItem) {
+        guard let url = item.representedObject as? URL, FileManager.default.fileExists(atPath: url.path) else { return }
+        if DeliveryFiles.canOpen(url), NSWorkspace.shared.open(url) { return }
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
 }
 
 private final class ReviewDocument: NSView {
     override var isFlipped: Bool { true }
 }
 
+private class ReviewButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+private final class ReviewBodyButton: ReviewButton {
+    weak var scrollView: NSScrollView?
+
+    override func scrollWheel(with event: NSEvent) {
+        scrollView?.scrollWheel(with: event)
+    }
+}
+
+private final class ReviewCardSurface: NSView {
+    let openBody = ReviewBodyButton(frame: .zero)
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard let hit = super.hitTest(point) else { return nil }
+        guard !openBody.isHidden else { return hit }
+        var ancestor: NSView? = hit
+        while let candidate = ancestor, candidate !== self {
+            if candidate is NSButton || candidate is NSScroller { return hit }
+            ancestor = candidate.superview
+        }
+        return openBody
+    }
+}
+
+private final class ReviewChoiceButton: ReviewButton {
+    private var hoverArea: NSTrackingArea?
+    private var hovered = false
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovered = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovered = false; needsDisplay = true }
+    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); needsDisplay = true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let selected = state == .on
+        let active = hovered || cell?.isHighlighted == true
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8)
+        let fill = selected ? NSColor.systemBlue.withAlphaComponent(0.20)
+            : active ? NSColor.systemBlue.withAlphaComponent(0.12) : NSColor.labelColor.withAlphaComponent(0.05)
+        let border = selected ? NSColor.systemBlue.withAlphaComponent(0.65)
+            : active ? NSColor.systemBlue.withAlphaComponent(0.45) : NSColor.labelColor.withAlphaComponent(0.16)
+        fill.setFill(); path.fill()
+        border.setStroke(); path.lineWidth = 1; path.stroke()
+        let color = selected ? NSColor.systemBlue : NSColor.secondaryLabelColor
+        if let image = NSImage(systemSymbolName: selected ? "checkmark.circle.fill" : "circle", accessibilityDescription: nil) {
+            let configuration = NSImage.SymbolConfiguration(pointSize: 11, weight: .regular)
+                .applying(.init(paletteColors: [color]))
+            let symbol = image.withSymbolConfiguration(configuration) ?? image
+            symbol.draw(in: NSRect(x: 9, y: (bounds.height - 12) / 2, width: 12, height: 12))
+        }
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        (title as NSString).draw(in: NSRect(x: 29, y: (bounds.height - 16) / 2, width: max(0, bounds.width - 39), height: 16),
+            withAttributes: [.font: font ?? .systemFont(ofSize: 12), .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph])
+    }
+}
+
 final class ReviewPanel: NSViewController, NSTextFieldDelegate {
+    private let card = ReviewCardSurface()
     private let scroll = NSScrollView()
+    private let decisionFooter = NSStackView()
+    private var scrollBottom: NSLayoutConstraint!
     private var document = ReviewDocument()
     private var signature = ""
     private var choices: [String: String] = [:]
@@ -517,24 +910,39 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
     private var radios: [String: [NSButton]] = [:]
     private var submitButton: NSButton?
     private var activeReview: LiveReview?
+    var showingReadOnlyNotice: Bool { activeReview?.method == LiveReview.noticeMethod }
     private var selectedKey: String?
-    private let cardWidth: CGFloat = 288
-    private let inset: CGFloat = 8
+    private let cardWidth: CGFloat = 256
+    private let inset: CGFloat = 10
     var onConnect: (() -> Void)?
     var onClose: (() -> Void)?
+    var onSnooze: ((LiveReview) -> Void)?
+    var onAccessibilitySettings: (() -> Void)?
     var onOpenNative: ((String?) -> Void)?
     var onDecision: ((LiveReview, String) -> Void)?
+    var canSubmitDecision: ((LiveReview) -> Bool)?
     var onAnswers: ((LiveReview, [String: String]) -> Void)?
     var threadTitle: ((String) -> String)?
 
-    func selectThread(_ id: String, reviews: [LiveReview]) {
-        guard let review = reviews.first(where: { $0.thread == id }) else { return }
+    func focusReview(_ review: LiveReview) {
         selectedKey = review.key
         signature = ""
     }
 
     override func loadView() {
-        view = NSView(frame: NSRect(x: 0, y: 0, width: cardWidth, height: 110))
+        card.frame = NSRect(x: 0, y: 0, width: cardWidth, height: 110)
+        view = card
+        let open = card.openBody
+        open.frame = card.bounds
+        open.autoresizingMask = [.width, .height]
+        open.isBordered = false
+        open.title = ""
+        open.isHidden = true
+        open.setAccessibilityLabel("在 Codex 打开对应审批")
+        open.scrollView = scroll
+        open.target = self
+        open.action = #selector(openReadOnlyApproval)
+        card.addSubview(open)
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         // On unusually small displays the card can be narrower than its
@@ -542,9 +950,23 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
         scroll.hasHorizontalScroller = true
         scroll.autohidesScrollers = true
         scroll.scrollerStyle = .overlay
-        scroll.frame = view.bounds.insetBy(dx: inset, dy: inset)
-        scroll.autoresizingMask = [.width, .height]
+        scroll.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(scroll)
+        decisionFooter.translatesAutoresizingMaskIntoConstraints = false
+        decisionFooter.alignment = .centerY
+        decisionFooter.spacing = 5
+        decisionFooter.isHidden = true
+        view.addSubview(decisionFooter)
+        scrollBottom = scroll.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: inset)
+        NSLayoutConstraint.activate([
+            scroll.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: inset),
+            scroll.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -inset),
+            scroll.topAnchor.constraint(equalTo: view.topAnchor, constant: inset),
+            scrollBottom,
+            decisionFooter.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -inset),
+            decisionFooter.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -inset),
+            decisionFooter.heightAnchor.constraint(equalToConstant: 24)
+        ])
     }
 
     func update(_ reviews: [LiveReview], enabled: Bool, status: String) {
@@ -558,10 +980,21 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
         signature = next
         activeReview = selected
         selectedKey = selected?.key
+        if let selected, case .native = selected.kind {
+            card.openBody.isHidden = false
+        } else {
+            card.openBody.isHidden = true
+        }
         if !same { choices = [:]; typedChoices = []; submittedKey = nil }
         fields = [:]
         radios = [:]
         submitButton = nil
+        for child in decisionFooter.arrangedSubviews {
+            decisionFooter.removeArrangedSubview(child)
+            child.removeFromSuperview()
+        }
+        decisionFooter.isHidden = true
+        scrollBottom.constant = inset
 
         let body = NSStackView()
         body.orientation = .vertical
@@ -589,25 +1022,21 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
             add(label, to: body)
         }
 
-        let title: String
-        switch selected?.kind {
-        case let .decision(heading, _, _, _): title = heading
-        case .permissions: title = "允许本轮使用以下权限？"
-        case .questions: title = "请选择"
-        case .computerUse: title = "允许使用应用？"
-        case .native: title = "需要处理的请求"
-        case nil: title = "审批与提问"
-        }
-        let heading = NSTextField(labelWithString: title)
+        let projectTitle = selected.flatMap { threadTitle?($0.thread) } ?? ""
+        let heading = NSTextField(labelWithString: selected?.presentationTitle ?? "审批与提问")
         heading.font = .systemFont(ofSize: 13, weight: .semibold)
+        heading.lineBreakMode = .byTruncatingTail
+        heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let native = iconButton("arrow.up.right.square", label: "在 Codex 查看", action: #selector(openNative))
         let collapse = iconButton("chevron.down", label: "收起审批卡片", action: #selector(closeCard))
-        let header = NSStackView(views: [heading, NSView(), native, collapse])
+        var headerViews: [NSView] = [heading, NSView()]
+        if selected != nil {
+            headerViews.append(iconButton("clock", label: "10 分钟后提醒", action: #selector(snoozeReview)))
+        }
+        headerViews.append(contentsOf: [native, collapse])
+        let header = NSStackView(views: headerViews)
         header.spacing = 4
         add(header, to: body)
-        if let selected, let title = threadTitle?(selected.thread), !title.isEmpty {
-            line(title)
-        }
 
         if reviews.count > 1 {
             let picker = NSPopUpButton()
@@ -623,13 +1052,15 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
             picker.action = #selector(selectReview(_:))
             add(picker, to: body)
         }
-        if selected != nil && (status.contains("未确认") || status.contains("未获确认") || status.contains("已更新")) {
+        if selected != nil && (status.contains("未确认") || status.contains("未获确认") || status.contains("已更新") ||
+                               ([LiveReview.nativeApprovalMethod, LiveReview.nativeQuestionMethod].contains(selected?.method ?? "") &&
+                                status == "正在提交到 Codex")) {
             line(status)
         }
         if let selected {
             switch selected.kind {
             case let .decision(_, detail, allowed, _):
-                line(detail)
+                if !detail.isEmpty { line(detail) }
                 addDecisions(allowed, to: body)
             case let .permissions(detail, _):
                 line(detail)
@@ -638,11 +1069,11 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
                 if questions.count > 1 { line("选完即提交；填写其他答案后请点提交。") }
                 for question in questions {
                     if !question.title.isEmpty, question.title != question.text { line(question.title) }
-                    line(question.text, heading: true)
+                    line(question.text)
                     addQuestion(question, to: body)
                 }
                 let button = smallButton("提交答案", action: #selector(submit))
-                button.isEnabled = activeReview?.response(answers: choices) != nil
+                button.isEnabled = activeReview?.acceptsAnswers(choices) == true
                 button.isHidden = typedChoices.isEmpty
                 submitButton = button
                 addActionRow([button], to: body)
@@ -650,28 +1081,69 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
                 line(message, heading: true)
                 line(detail)
                 addDecisions(["acceptForSession", "decline"], to: body)
+            case let .form(message, fields):
+                line(message)
+                if fields.isEmpty {
+                    addDecisions(["accept", "decline", "cancel"], to: body)
+                } else {
+                    for field in fields { addQuestion(field.question, to: body) }
+                    let submit = smallButton("提交答案", action: #selector(submit))
+                    submit.isEnabled = selected.response(answers: choices) != nil
+                    submitButton = submit
+                    addActionRow([smallButton("拒绝", action: #selector(declineForm)), submit], to: body)
+                }
             case .native:
+                if selected.method == LiveReview.noticeMethod {
+                    if selected.isQuestion {
+                        let questions = selected.payload["details"] as? [String] ?? []
+                        for prompt in questions.prefix(10) { line(String(prompt.prefix(1000)), heading: true) }
+                        addActionRow([smallButton("在 Codex 回答", action: #selector(openNative))], to: body)
+                        break
+                    }
+                    if onAccessibilitySettings != nil {
+                        line("后台处理需要设备控制权限。")
+                    } else if status.hasPrefix("后台审批测试 · ") {
+                        line(String(status.dropFirst("后台审批测试 · ".count)))
+                    } else {
+                        line("在 Codex 打开对应对话处理。")
+                    }
+                    if onAccessibilitySettings != nil {
+                        addActionRow([smallButton("打开辅助功能设置", action: #selector(openAccessibilitySettings))], to: body)
+                    }
+                    break
+                }
                 let kind: String
                 switch selected.method {
                 case "item/commandExecution/requestApproval": kind = "终端命令审批"
                 case "item/fileChange/requestApproval": kind = "文件修改审批"
+                case "item/permissions/requestApproval": kind = selected.presentationTitle
                 case "mcpServer/elicitation/request": kind = "连接工具的确认或表单"
                 case "item/tool/requestOptionPicker": kind = "选项选择"
+                case "execCommandApproval": kind = "旧版命令审批"
+                case "applyPatchApproval": kind = "旧版文件修改审批"
                 default: kind = "此类请求"
                 }
                 line(kind + "需要在 Codex 查看完整内容并处理。")
+                if let message = selected.payload["message"] as? String ?? selected.payload["reason"] as? String,
+                   !message.isEmpty, message.count <= 8000 { line(message) }
             }
+            if !projectTitle.isEmpty { line(projectTitle) }
         } else {
             line(status)
-            if !enabled {
+            if onAccessibilitySettings != nil {
+                addActionRow([smallButton("打开辅助功能设置", action: #selector(openAccessibilitySettings))], to: body)
+            } else if !enabled {
                 addActionRow([smallButton("连接本机 Codex", action: #selector(connect))], to: body)
             }
         }
         let height = ceil(document.fittingSize.height)
         document.frame.size = NSSize(width: width, height: height)
-        preferredContentSize = NSSize(width: cardWidth, height: min(height, 284) + 2 * inset)
+        preferredContentSize = NSSize(width: cardWidth, height: min(height, decisionFooter.isHidden ? 284 : 252)
+                                       + 2 * inset + (decisionFooter.isHidden ? 0 : 31))
         scroll.documentView = document
     }
+
+    @objc private func openAccessibilitySettings() { onAccessibilitySettings?() }
 
     private func add(_ view: NSView, to stack: NSStackView) {
         stack.addArrangedSubview(view)
@@ -679,7 +1151,7 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
     }
 
     private func smallButton(_ title: String, action: Selector) -> NSButton {
-        let button = NSButton(title: title, target: self, action: action)
+        let button = ReviewButton(title: title, target: self, action: action)
         button.bezelStyle = .rounded
         button.controlSize = .small
         button.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -688,7 +1160,7 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
 
     private func iconButton(_ name: String, label: String, action: Selector) -> NSButton {
         let image = NSImage(systemSymbolName: name, accessibilityDescription: label) ?? NSImage()
-        let button = NSButton(image: image, target: self, action: action)
+        let button = ReviewButton(image: image, target: self, action: action)
         button.isBordered = false
         button.toolTip = label
         button.setAccessibilityLabel(label)
@@ -704,20 +1176,57 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
 
     private func addDecisions(_ decisions: [String], to stack: NSStackView) {
         let captions = ["accept": "允许本次", "acceptForSession": "本次会话允许", "decline": "拒绝", "cancel": "取消"]
-        let buttons = decisions.reversed().map { decision in
+        let main = decisions.filter { decision in
+            if decision == "acceptForSession" { return !decisions.contains("accept") }
+            if decision == "cancel" { return !decisions.contains("decline") }
+            return true
+        }
+        let secondary = decisions.filter { !main.contains($0) }
+        if !secondary.isEmpty {
+            let options = iconButton("ellipsis", label: "更多选项", action: #selector(showDecisionOptions(_:)))
+            options.isEnabled = activeReview.map { canSubmitDecision?($0) ?? true } ?? false
+            options.menu = NSMenu()
+            for decision in secondary {
+                let item = options.menu?.addItem(withTitle: captions[decision] ?? decision,
+                                                 action: #selector(decideMenu(_:)), keyEquivalent: "")
+                item?.target = self
+                item?.representedObject = decision
+            }
+            decisionFooter.addArrangedSubview(options)
+        }
+        let buttons = main.reversed().map { decision in
             let button = smallButton(captions[decision] ?? decision, action: #selector(decide(_:)))
+            if let review = activeReview { button.isEnabled = canSubmitDecision?(review) ?? true }
             button.identifier = NSUserInterfaceItemIdentifier(decision)
             if decision == "accept" || decision == "acceptForSession" { button.bezelColor = .systemBlue }
             return button
         }
-        addActionRow(buttons, to: stack)
+        buttons.forEach { decisionFooter.addArrangedSubview($0) }
+        decisionFooter.isHidden = false
+        scrollBottom.constant = inset + 31
+    }
+
+    @objc private func showDecisionOptions(_ sender: NSButton) {
+        sender.menu?.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY + 3), in: sender)
+    }
+
+    @objc private func decideMenu(_ item: NSMenuItem) {
+        guard let activeReview, let decision = item.representedObject as? String,
+              canSubmitDecision?(activeReview) ?? true else { return }
+        onDecision?(activeReview, decision)
     }
 
     private func addQuestion(_ q: ReviewQuestion, to stack: NSStackView) {
         for option in q.options {
-            let button = NSButton(radioButtonWithTitle: option.label, target: self, action: #selector(selectOption(_:)))
+            let button = ReviewChoiceButton(title: option.label, target: self, action: #selector(selectOption(_:)))
+            if let review = activeReview { button.isEnabled = canSubmitDecision?(review) ?? true }
+            button.isBordered = false
+            button.controlSize = .small
+            button.font = .systemFont(ofSize: 12)
+            button.alignment = .left
+            button.heightAnchor.constraint(equalToConstant: 28).isActive = true
             button.identifier = NSUserInterfaceItemIdentifier(q.id)
-            button.toolTip = option.detail
+            button.toolTip = option.detail.isEmpty ? option.label : option.label + "\n" + option.detail
             button.state = choices[q.id] == option.label && !typedChoices.contains(q.id) ? .on : .off
             radios[q.id, default: []].append(button)
             add(button, to: stack)
@@ -731,17 +1240,45 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
         if q.allowsOther {
             let field = q.secret ? NSSecureTextField() : NSTextField()
             field.placeholderString = q.options.isEmpty ? "输入答案" : "其他答案"
+            field.font = .systemFont(ofSize: 12)
+            field.isBezeled = false
+            field.drawsBackground = false
             field.identifier = NSUserInterfaceItemIdentifier(q.id)
             field.delegate = self
             if typedChoices.contains(q.id) { field.stringValue = choices[q.id] ?? "" }
             fields[q.id] = field
+            if !q.options.isEmpty, !typedChoices.contains(q.id) {
+                field.isHidden = true
+                let other = smallButton("其他…", action: #selector(showOther(_:)))
+                other.bezelStyle = .inline
+                other.alignment = .left
+                other.identifier = NSUserInterfaceItemIdentifier(q.id)
+                add(other, to: stack)
+            }
             add(field, to: stack)
         }
     }
 
+    @objc private func showOther(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue, let field = fields[id] else { return }
+        sender.isHidden = true
+        field.isHidden = false
+        view.window?.makeFirstResponder(field)
+        resizeDocument()
+        onRefresh?()
+    }
+
+    private func resizeDocument() {
+        let height = ceil(document.fittingSize.height)
+        document.frame.size.height = height
+        preferredContentSize.height = min(height, 284) + 2 * inset
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
     private func refreshSubmit() {
-        submitButton?.isEnabled = activeReview?.response(answers: choices) != nil
-        submitButton?.isHidden = typedChoices.isEmpty
+        submitButton?.isEnabled = activeReview?.acceptsAnswers(choices) == true
+        if case .form = activeReview?.kind { submitButton?.isHidden = false }
+        else { submitButton?.isHidden = typedChoices.isEmpty }
     }
 
     func controlTextDidChange(_ notification: Notification) {
@@ -760,7 +1297,7 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
         fields[id]?.stringValue = ""
         refreshSubmit()
         if typedChoices.isEmpty, let review = activeReview, submittedKey != review.key,
-           review.response(answers: choices) != nil {
+           review.acceptsAnswers(choices) {
             submittedKey = review.key
             onAnswers?(review, choices)
         }
@@ -775,9 +1312,21 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
     var onRefresh: (() -> Void)?
     @objc private func connect() { onConnect?() }
     @objc private func closeCard() { onClose?() }
-    @objc private func openNative() { onOpenNative?(activeReview?.thread) }
+    @objc private func snoozeReview() { if let activeReview { onSnooze?(activeReview) } }
+    @objc private func openNative() {
+        let selected = activeReview
+        if let selected, selected.method == LiveReview.permissionHookMethod { onDecision?(selected, "cancel") }
+        onOpenNative?(selected?.thread)
+    }
+    @objc private func openReadOnlyApproval() {
+        guard !card.openBody.isHidden, let selected = activeReview else { return }
+        onOpenNative?(selected.thread)
+    }
     @objc private func decide(_ sender: NSButton) {
         if let review = activeReview, let decision = sender.identifier?.rawValue { onDecision?(review, decision) }
+    }
+    @objc private func declineForm() {
+        if let review = activeReview { onDecision?(review, "decline") }
     }
     @objc private func submit() { if let review = activeReview { onAnswers?(review, choices) } }
 }

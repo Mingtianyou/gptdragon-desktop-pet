@@ -173,7 +173,7 @@ final class GitHubUpdater {
     private nonisolated static func download(_ release: DownloadRelease) async throws -> URL {
         let files = FileManager.default
         let downloads = try files.url(for: .downloadsDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        let directory = downloads.appendingPathComponent("GPT娘桌宠-\(release.version)-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let directory = downloads.appendingPathComponent("Perch-\(release.version)-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try files.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         var keep = false
         defer { if !keep { try? files.removeItem(at: directory) } }

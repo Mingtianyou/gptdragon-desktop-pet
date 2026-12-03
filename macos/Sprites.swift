@@ -49,6 +49,8 @@ final class SpriteRows {
 // Four-frame transparent strips are decoded on demand. Only a small bounded
 // set stays resident; the next strip is prepared away from the UI thread.
 extension SpriteRows {
+    static let standardActionWidth = 384
+    static let flightActionWidth = 416
     private static let actionCache: NSCache<NSString, CGImage> = {
         let cache = NSCache<NSString, CGImage>()
         cache.totalCostLimit = 10 * 1024 * 1024
@@ -75,10 +77,15 @@ extension SpriteRows {
     func actionFrame(_ name: String, frame: Int) -> CGImage? {
         let selected = stableVideoFrame(name, frame: frame)
         guard selected >= 0, let image = loadActionStrip(name, index: selected / 4) else { return nil }
-        return image.cropping(to: CGRect(x: (selected % 4) * 384, y: 0, width: 384, height: 416))
+        let width = image.width / 4
+        guard (width == Self.standardActionWidth || width == Self.flightActionWidth),
+              image.height == 416 || (width == Self.flightActionWidth && (image.height == 448 || image.height == 544)) else { return nil }
+        return image.cropping(to: CGRect(x: (selected % 4) * width, y: 0, width: width, height: image.height))
     }
     func prefetchAction(_ name: String, frame: Int) {
-        let index = frame / 4, key = "\(name)/\(index)"
+        let selected = stableVideoFrame(name, frame: frame)
+        guard selected >= 0 else { return }
+        let index = selected / 4, key = "\(name)/\(index)"
         if Self.actionCache.object(forKey: key as NSString) != nil { return }
         Self.actionLock.lock()
         let inserted = Self.queued.insert(key).inserted

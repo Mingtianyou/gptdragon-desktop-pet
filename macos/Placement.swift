@@ -1,6 +1,62 @@
 import AppKit
 
 enum PetPlacement {
+    static let compactMusicWidth: CGFloat = 42
+    static let compactMusicHeight: CGFloat = 17
+    static let compactMusicInset: CGFloat = 4
+    static let normalRailHeight: CGFloat = 28
+    static let restingRailSize = NSSize(width: 22, height: 6)
+
+    static func normalRail(in area: NSRect, restingCenterX: CGFloat, baseline: CGFloat, expandedWidth: CGFloat?) -> NSRect {
+        let size = expandedWidth.map { NSSize(width: min($0, area.width), height: normalRailHeight) } ?? restingRailSize
+        let centerX = expandedWidth != nil ? area.midX : restingCenterX
+        return NSRect(x: centerX - size.width / 2, y: baseline + (normalRailHeight - size.height) / 2,
+                      width: size.width, height: size.height)
+    }
+
+    static func musicAnchorBounds(in visible: NSRect) -> NSRect {
+        // Leave room underneath the visible sprite for the compact rail and
+        // a five-point gap. Use this floor for both music rail states.
+        let clearance = min(visible.height, compactMusicInset + compactMusicHeight + 5)
+        return NSRect(x: visible.minX, y: visible.minY + clearance,
+                      width: visible.width, height: visible.height - clearance)
+    }
+
+    static func railFrame(anchor: NSPoint, size: NSSize, visible: NSRect) -> NSRect {
+        let width = min(visible.width, size.width)
+        return NSRect(x: min(max(anchor.x - width / 2, visible.minX), visible.maxX - width),
+                      y: max(visible.minY, anchor.y - size.height), width: width, height: size.height)
+    }
+
+    static func constrainAnchor(_ anchor: NSPoint, body: NSRect, visible: NSRect) -> NSPoint {
+        NSPoint(x: min(max(anchor.x, visible.minX - body.minX), visible.maxX - body.maxX),
+                y: min(max(anchor.y, visible.minY - body.minY), visible.maxY - body.maxY))
+    }
+
+    static func animationAnchor(_ requested: NSPoint, sourceInk: NSRect, scale: CGFloat, visible: NSRect) -> NSPoint {
+        let ink = NSRect(x: sourceInk.minX * scale, y: sourceInk.minY * scale,
+                         width: sourceInk.width * scale, height: sourceInk.height * scale)
+        return constrainAnchor(requested, body: ink, visible: visible)
+    }
+
+    static func taskCards(center: CGFloat, headTop: CGFloat, height: CGFloat,
+                          stacked: Bool, extraCount: Int, visible: NSRect) -> (front: NSRect, back: NSRect, extra: NSRect) {
+        let bounds = visible.insetBy(dx: 8, dy: 8)
+        let stackOffset = stacked ? NSPoint(x: 5, y: 6) : .zero
+        let width = min(216, max(1, bounds.width - stackOffset.x))
+        let x = min(max(center - width / 2, bounds.minX), bounds.maxX - width - stackOffset.x)
+        let y = min(max(headTop + 1, bounds.minY), bounds.maxY - height - stackOffset.y)
+        let front = NSRect(x: x, y: y, width: width, height: height)
+        let back = front.offsetBy(dx: stackOffset.x, dy: stackOffset.y)
+        let spaceAbove = bounds.maxY - front.maxY - 5
+        let showAbove = spaceAbove >= 44
+        let space = showAbove ? spaceAbove : front.minY - bounds.minY - 5
+        let extraHeight = min(CGFloat(extraCount) * 44, max(0, space))
+        let extra = NSRect(x: x, y: showAbove ? front.maxY + 5 : front.minY - 5 - extraHeight,
+                           width: width, height: extraHeight)
+        return (front, back, extra)
+    }
+
     // NSMenu positions its top-left corner at the supplied point. Keep the
     // whole menu within the usable display whenever it fits; on short screens
     // AppKit can still scroll a menu taller than the visible area.

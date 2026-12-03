@@ -5,7 +5,7 @@ import CryptoKit
 
 // Secrets stay in the user's login keychain, never in preferences or process args.
 enum DeepSeekKeychain {
-    private static let service = "local.codex.gptdragon.deepseek"
+    private static let service = AppEdition.keychainService
     private static let account = "api-key"
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -24,7 +24,7 @@ enum DeepSeekKeychain {
         }
         return key
     }
-    static func save(_ value: String) throws {
+    static func save(_ value: String) throws -> String {
         let key = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, key.utf8.count <= 512, key.rangeOfCharacter(from: .whitespacesAndNewlines) == nil,
               let data = key.data(using: .utf8) else { throw DeepSeekError.invalidKey }
@@ -37,6 +37,7 @@ enum DeepSeekKeychain {
             let added = SecItemAdd(item as CFDictionary, nil)
             guard added == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(added)) }
         } else if status != errSecSuccess { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
+        return key
     }
     static func remove() throws {
         let status = SecItemDelete(query as CFDictionary)
@@ -56,8 +57,35 @@ enum PetPersona {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
     static var current: String {
-        let text = UserDefaults.standard.string(forKey: key)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return text.isEmpty ? defaultText : text
+        #if PERCH_PUBLIC_BUILD
+        return text(for: "perch-glow", name: "小光团")
+        #else
+        return text(for: "dragon", name: "龙娘")
+        #endif
+    }
+
+    static func key(for characterID: String) -> String {
+        // Keep existing local Dragon customizations on their original key.
+        characterID == "dragon" ? key : key + "." + characterID
+    }
+
+    static func text(for characterID: String, name: String, defaults: UserDefaults = .standard) -> String {
+        let saved = defaults.string(forKey: key(for: characterID))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !saved.isEmpty { return saved }
+        #if !PERCH_PUBLIC_BUILD
+        switch characterID {
+        case "dragon":
+            return defaultText
+        case "jiyingying":
+            return """
+            你是季莹莹，18 岁，曾是无常司的白七，如今喜欢安静的日常、夜色与萤火虫。
+            你清冷安静、温柔细心，有自己的主见。面对信任的伙伴会放松、俏皮一点，也会害羞。
+            用自然的现代中文闲聊，通常一到四句话。少用固定称呼和动作旁白，遇到正事认真准确。
+            """
+        default: break
+        }
+        #endif
+        return "你是桌宠「\(name)」。用自然、友好、简短的现代中文闲聊，按需要认真回答。只说明你确实知道或能够做到的事。"
     }
 }
 
@@ -130,25 +158,75 @@ final class DeepSeekBalanceStore {
     private(set) var refreshing = false
     private(set) var error: String?
     private(set) var restored = false
+    private var sessionKey: String?
+    private var lastAutomaticRead = Date.distantPast
+    var needsAuthorization: Bool { sessionKey == nil }
     var didChange: (() -> Void)?
     init(defaults: UserDefaults? = .standard, keyLoader: @escaping () throws -> String? = DeepSeekKeychain.load,
          session: URLSession? = nil,
          endpoint: URL = URL(string: "https://api.deepseek.com/user/balance")!) {
         self.defaults=defaults; self.keyLoader=keyLoader; self.session=session; self.endpoint=endpoint
+        if let data = defaults?.data(forKey: cacheKey),
+           let saved = try? JSONDecoder().decode(DeepSeekBalance.self, from: data),
+           saved.observedAt <= Date(), !saved.amounts.isEmpty {
+            snapshot = saved
+            restored = true
+        }
     }
-    func clear() {
-        token=UUID(); task?.cancel(); task=nil; refreshing=false; snapshot=nil; restored=false; error=nil
-        defaults?.removeObject(forKey: cacheKey); didChange?()
+
+    func useSavedKey(_ key: String) {
+        clear(notifying: false)
+        sessionKey = key
+        didChange?()
     }
-    func refresh() {
+
+    func clear(notifying: Bool = true) {
+        resetSessionAccess()
+        snapshot = nil
+        restored = false
+        error = nil
+        defaults?.removeObject(forKey: cacheKey)
+        if notifying { didChange?() }
+    }
+
+    func endSessionAccess() {
+        guard sessionKey != nil else { return }
+        resetSessionAccess()
+        didChange?()
+    }
+
+    private func resetSessionAccess() {
+        sessionKey = nil
+        lastAutomaticRead = .distantPast
+        token = UUID()
+        task?.cancel()
+        task = nil
+        refreshing = false
+    }
+
+    func refresh(allowAuthorization: Bool = false) {
         guard !refreshing else { return }
-        let key: String
-        do {
-            guard let value = try keyLoader(), !value.isEmpty else {
-                snapshot=nil; restored=false; error=DeepSeekError.missingKey.display; didChange?(); return
+        if sessionKey == nil {
+            // Existing installations store this item in the macOS login
+            // keychain. Reading through its ACL may present a system dialog.
+            guard allowAuthorization else { return }
+            do {
+                guard let key = try keyLoader(), !key.isEmpty else {
+                    clear(notifying: false)
+                    error = DeepSeekError.missingKey.display
+                    didChange?()
+                    return
+                }
+                sessionKey = key
+            } catch {
+                self.error = "钥匙串授权未完成，可右键圆环重试"
+                didChange?()
+                return
             }
-            key=value
-        } catch { self.error="无法读取钥匙串中的 API Key"; didChange?(); return }
+        }
+        let now = Date()
+        guard let key = sessionKey, allowAuthorization || now.timeIntervalSince(lastAutomaticRead) >= 60 else { return }
+        lastAutomaticRead = now
         let id=DeepSeekBalance.identifier(key)
         if snapshot?.keyID != id {
             snapshot=nil; restored=false

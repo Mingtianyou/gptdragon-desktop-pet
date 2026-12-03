@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>GPT娘桌宠</string>
+	<string>Perch</string>
 	<key>CFBundleExecutable</key>
 	<string>GPTDragon</string>
 	<key>CFBundleIconFile</key>
@@ -11,19 +11,19 @@
 	<key>CFBundleIdentifier</key>
 	<string>local.codex.gptdragon</string>
 	<key>CFBundleName</key>
-	<string>GPT娘桌宠</string>
+	<string>Perch</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-    <string>0.9.15</string>
+	<string>0.9.52</string>
 	<key>CFBundleVersion</key>
-    <string>0.9.15</string>
+	<string>0.9.52</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>用于读取音乐播放状态，在播放歌曲时让桌宠唱歌。</string>
+	<string>用于读取 Apple Music 正在播放的歌曲和封面、联动唱歌动画，以及响应你在胶囊中的播放操作。</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 </dict>

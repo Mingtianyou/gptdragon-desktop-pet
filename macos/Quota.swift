@@ -5,17 +5,24 @@ struct QuotaWindow: Codable {
     let remaining: Int
     let minutes: Int
     let reset: Date?
+    let unlimited: Bool?
 
     init?(_ object: Any?) {
         guard let data = object as? [String: Any],
-              let number = data["usedPercent"] as? NSNumber,
-              CFGetTypeID(number) != CFBooleanGetTypeID(),
-              number.doubleValue.isFinite,
-              let minutes = data["windowDurationMins"] as? Int, minutes > 0 else { return nil }
-        let used = number.doubleValue
-        remaining = Int((100 - min(100, max(0, used))).rounded())
+              let minutes = (data["windowDurationMins"] ?? data["window_minutes"]) as? Int, minutes > 0 else { return nil }
         self.minutes = minutes
-        if let epoch = data["resetsAt"] as? NSNumber,
+        if let flag = (data["unlimited"] ?? data["isUnlimited"] ?? data["is_unlimited"]) as? NSNumber,
+           CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue {
+            unlimited = true
+            remaining = 100
+            reset = nil
+            return
+        }
+        guard let number = (data["usedPercent"] ?? data["used_percent"]) as? NSNumber,
+              CFGetTypeID(number) != CFBooleanGetTypeID(), number.doubleValue.isFinite else { return nil }
+        unlimited = nil
+        remaining = Int((100 - min(100, max(0, number.doubleValue))).rounded())
+        if let epoch = (data["resetsAt"] ?? data["resets_at"]) as? NSNumber,
            CFGetTypeID(epoch) != CFBooleanGetTypeID(), epoch.doubleValue.isFinite, epoch.doubleValue > 0 {
             reset = Date(timeIntervalSince1970: epoch.doubleValue)
         } else { reset = nil }
@@ -28,21 +35,97 @@ struct QuotaWindow: Codable {
         if minutes % 60 == 0 { return "\(minutes / 60) 小时" }
         return "\(minutes) 分钟"
     }
+
+    func resetCountdown(at now: Date) -> String? {
+        guard let seconds = reset?.timeIntervalSince(now), seconds > 0,
+              let minutes = Int(exactly: (seconds / 60).rounded(.down)) else { return nil }
+        if minutes == 0 { return "不到 1 分钟后重置" }
+        let days = minutes / 1_440
+        let hours = minutes / 60 % 24
+        let remainder = minutes % 60
+        if days > 0 {
+            return hours > 0 ? "\(days) 天 \(hours) 小时后重置" : "\(days) 天后重置"
+        }
+        if hours > 0 {
+            return remainder > 0 ? "\(hours) 小时 \(remainder) 分后重置" : "\(hours) 小时后重置"
+        }
+        return "\(minutes) 分钟后重置"
+    }
 }
 
 struct QuotaSnapshot: Codable {
     let windows: [QuotaWindow]
     let observedAt: Date
 
-    var preferred: QuotaWindow? { windows.first { $0.minutes == 300 } ?? windows.first }
+    var preferred: QuotaWindow? {
+        windows.first { $0.minutes == 300 && $0.unlimited != true } ?? windows.first { $0.unlimited != true }
+    }
 
-    func estimatedConsumption(since earlier: QuotaSnapshot) -> Int? {
-        guard let now = preferred,
-              let before = earlier.windows.first(where: { $0.minutes == now.minutes }),
-              let nowReset = now.reset, let beforeReset = before.reset,
-              nowReset == beforeReset, nowReset > observedAt,
-              earlier.observedAt <= observedAt, before.remaining >= now.remaining else { return nil }
-        return before.remaining - now.remaining
+    func estimatedConsumption(since earlier: QuotaSnapshot) -> QuotaConsumption? {
+        guard earlier.observedAt < observedAt else { return nil }
+        let ordered = windows.sorted { ($0.minutes != 300 ? 1 : 0, $0.minutes) < ($1.minutes != 300 ? 1 : 0, $1.minutes) }
+        for window in ordered where window.unlimited != true {
+            guard let before = earlier.windows.first(where: { $0.minutes == window.minutes }),
+                  before.unlimited != true, let reset = window.reset, before.reset == reset, reset > observedAt,
+                  before.remaining >= window.remaining else { continue }
+            return QuotaConsumption(window: window, percent: before.remaining - window.remaining)
+        }
+        return nil
+    }
+}
+
+struct QuotaConsumption {
+    let window: QuotaWindow
+    let percent: Int
+}
+
+struct TurnQuotaReadings {
+    var before: QuotaSnapshot?
+    var first: QuotaSnapshot?
+    var latest: QuotaSnapshot?
+
+    private static let startMarker = Data("\"task_started\"".utf8)
+    private static let quotaMarker = Data("\"token_count\"".utf8)
+
+    static func read(at url: URL, turn: Turn) -> Self {
+        guard let file = try? FileHandle(forReadingFrom: url) else { return Self() }
+        defer { try? file.close() }
+        guard let end = try? file.seekToEnd(), end > 0 else { return Self() }
+        let limit: UInt64 = turn.status == .inProgress ? 512 * 1024 : 2 * 1024 * 1024
+        let count = min(end, limit)
+        guard (try? file.seek(toOffset: end - count)) != nil,
+              let data = try? file.read(upToCount: Int(count)), let newline = data.lastIndex(of: 10) else { return Self() }
+        let start = Date(timeIntervalSince1970: Double(turn.started))
+        let finish = turn.ended > 0 ? Date(timeIntervalSince1970: Double(turn.ended) + 1) : .distantFuture
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        var readings = Self()
+        var activeID: String?
+        for line in data[...newline].split(separator: 10).dropFirst(count < end ? 1 : 0) {
+            guard line.count <= 65_536,
+                  line.range(of: startMarker) != nil || line.range(of: quotaMarker) != nil,
+                  let event = (try? JSONSerialization.jsonObject(with: Data(line))) as? [String: Any],
+                  event["type"] as? String == "event_msg", let payload = event["payload"] as? [String: Any] else { continue }
+            if payload["type"] as? String == "task_started" {
+                activeID = payload["turn_id"] as? String
+                if activeID == turn.id { readings.first = nil; readings.latest = nil }
+                continue
+            }
+            guard payload["type"] as? String == "token_count", let limits = payload["rate_limits"] as? [String: Any],
+                  limits["limit_id"] == nil || limits["limit_id"] as? String == "codex",
+                  let stamp = event["timestamp"] as? String, let observedAt = formatter.date(from: stamp),
+                  observedAt < finish else { continue }
+            let windows = [QuotaWindow(limits["primary"]), QuotaWindow(limits["secondary"])].compactMap { $0 }
+            guard !windows.isEmpty else { continue }
+            let value = QuotaSnapshot(windows: windows, observedAt: observedAt)
+            if activeID == turn.id || (activeID == nil && observedAt >= start) {
+                if readings.first == nil { readings.first = value }
+                readings.latest = value
+            } else if observedAt < start && start.timeIntervalSince(observedAt) <= 300 {
+                readings.before = value
+            }
+        }
+        return readings
     }
 }
 
@@ -171,6 +254,7 @@ final class QuotaStore {
     private(set) var isRestoredSnapshot = false
     private(set) var isRefreshing = false
     private(set) var failed = false
+    private var lastRefreshStarted: Date?
     private var callbacks: [(QuotaSnapshot?) -> Void] = []
     private var nextCallbacks: [(QuotaSnapshot?) -> Void] = []
     var didChange: (() -> Void)?
@@ -196,10 +280,31 @@ final class QuotaStore {
             return
         }
         if let completion { callbacks.append(completion) }
+        lastRefreshStarted = Date()
         isRefreshing = true
         failed = false
         didChange?()
         reader.start()
+    }
+
+    func refreshIfStale() {
+        let now = Date()
+        guard [snapshot?.observedAt, lastRefreshStarted].compactMap({ $0 })
+            .allSatisfy({ now.timeIntervalSince($0) >= 60 }) else { return }
+        refresh()
+    }
+
+    func useRecorded(_ value: QuotaSnapshot) {
+        guard snapshot.map({ $0.observedAt < value.observedAt }) ?? true else { return }
+        store(value)
+        didChange?()
+    }
+
+    private func store(_ value: QuotaSnapshot) {
+        snapshot = value
+        isRestoredSnapshot = false
+        failed = false
+        if let data = try? JSONEncoder().encode(value) { defaults?.set(data, forKey: cacheKey) }
     }
 
     private func received(_ result: Result<[QuotaWindow], Error>) {
@@ -207,10 +312,7 @@ final class QuotaStore {
         switch result {
         case .success(let windows):
             let value = QuotaSnapshot(windows: windows, observedAt: Date())
-            snapshot = value
-            isRestoredSnapshot = false
-            if let data = try? JSONEncoder().encode(value) { defaults?.set(data, forKey: cacheKey) }
-            failed = false
+            store(value)
             latest = value
         case .failure:
             failed = true
@@ -232,6 +334,43 @@ final class QuotaStore {
 
 
 final class QuotaButton: NSButton {
+    struct Indicator: Equatable {
+        struct Period: Equatable {
+            let label: String
+            let remaining: Int?
+            let reset: String?
+        }
+
+        struct Section: Equatable {
+            let title: String?
+            let periods: [Period]
+        }
+
+        let provider: QuotaProvider
+        let periods: [Period]
+        let note: String?
+        var sections: [Section] = []
+
+        var remaining: Int? { periods.compactMap(\.remaining).first }
+        var color: NSColor {
+            switch provider {
+            case .codex: return .systemBlue
+            case .antigravity: return .systemPurple
+            case .gemini: return .systemTeal
+            case .deepseek: return .systemIndigo
+            }
+        }
+        var icon: NSImage? {
+            switch provider {
+            case .codex: return ProviderIcon.codex
+            case .antigravity: return CompanionAgent.antigravity.icon
+            case .gemini: return CompanionAgent.gemini.icon
+            case .deepseek: return GlassMetrics.symbol("waveform", label: provider.shortTitle)
+            }
+        }
+    }
+
+    private var indicators: [Indicator] = []
     private var tracking: NSTrackingArea?
     private var primary: Int?
     private var secondary: Int?
@@ -240,10 +379,27 @@ final class QuotaButton: NSButton {
     private var balanceWarning = false
     private var hoverDelay: Timer?
     private var hoverHint: FloatingGlassPanel?
+    private var hoverBody: NSView?
+    private var hoverFills: [(layer: CALayer, width: CGFloat)] = []
+    private var hoverMotion: Timer?
+    private var hoverOpen = false
+    private var hoverProgress: CGFloat = 0
+    private var hoverFrame = NSRect.zero
+    private var hoverHostOrigin = NSPoint.zero
+    private var hoverTravel: CGFloat = 0
+    private weak var comparisonAnchor: NSView?
+    private var codexHover: (five: QuotaWindow?, week: QuotaWindow?, note: String?)?
+    private var assistantHover: (quota: AssistantQuota, note: String?)?
+    private var assistantProvider: QuotaProvider?
+    private var emptyQuotaNote: String?
+    private var balanceHover: (snapshot: DeepSeekBalance?, note: String) = (nil, "")
     private(set) var hoverText = "额度暂不可用，点击重试"
+    var noticeAccent: (period: String, color: NSColor)? {
+        didSet { needsDisplay = true }
+    }
     var onHover: (() -> Void)?
     var hoverEnabled = false {
-        didSet { if !hoverEnabled { dismissHoverHint() } }
+        didSet { if !hoverEnabled && comparisonAnchor == nil { dismissHoverHint() } }
     }
 
     override init(frame: NSRect) {
@@ -264,8 +420,12 @@ final class QuotaButton: NSButton {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard hoverEnabled, hoverDelay == nil, hoverHint == nil else { return }
+        guard hoverEnabled, comparisonAnchor == nil, hoverDelay == nil, !hoverOpen else { return }
         onHover?()
+        if hoverHint != nil {
+            showHoverHint()
+            return
+        }
         let delay = Timer(timeInterval: 0.2, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.hoverDelay = nil
@@ -275,37 +435,51 @@ final class QuotaButton: NSButton {
         RunLoop.main.add(delay, forMode: .common)
     }
 
-    override func mouseExited(with event: NSEvent) { dismissHoverHint() }
+    override func mouseExited(with event: NSEvent) {
+        if comparisonAnchor == nil { dismissHoverHint() }
+    }
+
+    func showComparison(anchoredTo anchor: NSView) {
+        hoverDelay?.invalidate()
+        hoverDelay = nil
+        comparisonAnchor = anchor
+        showHoverHint()
+    }
+
+    func dismissComparison() {
+        comparisonAnchor = nil
+        dismissHoverHint()
+    }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow !== window { dismissHoverHint() }
+        if newWindow !== window && comparisonAnchor == nil { dismissHoverHint(animated: false) }
         super.viewWillMove(toWindow: newWindow)
     }
 
     private func showHoverHint() {
-        guard hoverEnabled, let host = window, host.isVisible,
-              !isHiddenOrHasHiddenAncestor, let screen = host.screen else { return }
-        let label = NSTextField(wrappingLabelWithString: hoverText)
-        label.font = .systemFont(ofSize: 11)
-        label.maximumNumberOfLines = 0
-        label.preferredMaxLayoutWidth = 220
-        let fit = label.fittingSize
-        let size = NSSize(width: min(220, ceil(fit.width)) + 18, height: ceil(fit.height) + 12)
-        label.frame = NSRect(x: 9, y: 6, width: size.width - 18, height: size.height - 12)
-
+        let anchorView = comparisonAnchor ?? self
+        guard comparisonAnchor != nil || hoverEnabled,
+              let host = anchorView.window, host.isVisible,
+              !anchorView.isHiddenOrHasHiddenAncestor, let screen = host.screen else { return }
         let visible = screen.visibleFrame
-        let anchor = host.convertToScreen(convert(bounds, to: nil))
+        let maxWidth = visible.width - 26
+        hoverFills.removeAll(keepingCapacity: true)
+        let content = deepSeekMode ? balanceHint(maxWidth: maxWidth) : quotaHint(hoverIndicators(at: Date()), maxWidth: maxWidth)
+        let size = NSSize(width: ceil(content.frame.width) + 18, height: ceil(content.frame.height) + 12)
+        content.frame.origin = NSPoint(x: 9, y: 6)
+
+        let anchor = host.convertToScreen(anchorView.convert(anchorView.bounds, to: nil))
         let gap: CGFloat = 6
         let above = anchor.maxY + gap
-        let y = above + size.height <= visible.maxY ? above : anchor.minY - gap - size.height
-        let frame = NSRect(x: min(max(anchor.midX - size.width / 2, visible.minX), visible.maxX - size.width),
-                           y: max(visible.minY, y), width: size.width, height: size.height)
-        let hint: FloatingGlassPanel
-        if let hoverHint {
-            hint = hoverHint
-        } else {
-            hint = FloatingGlassPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
-                                      backing: .buffered, defer: false)
+        let opensAbove = above + size.height <= visible.maxY
+        let y = opensAbove ? above : anchor.minY - gap - size.height
+        hoverFrame = NSRect(x: min(max(anchor.midX - size.width / 2, visible.minX), visible.maxX - size.width),
+                             y: max(visible.minY, y), width: size.width, height: size.height)
+        hoverHostOrigin = host.frame.origin
+        hoverTravel = opensAbove ? -14 : 14
+        if hoverHint == nil {
+            let hint = FloatingGlassPanel(contentRect: hoverFrame, styleMask: [.borderless, .nonactivatingPanel],
+                                          backing: .buffered, defer: false)
             hint.keyAllowed = false
             hint.isReleasedWhenClosed = false
             hint.hidesOnDeactivate = false
@@ -315,70 +489,407 @@ final class QuotaButton: NSButton {
             hint.hasShadow = true
             hint.level = host.level
             hint.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
-            let backdrop = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-            backdrop.material = .toolTip
-            backdrop.blendingMode = .behindWindow
-            backdrop.state = .active
-            backdrop.wantsLayer = true
-            backdrop.layer?.cornerRadius = 8
-            backdrop.layer?.masksToBounds = true
-            hint.contentView = backdrop
+            let body = NSView(frame: NSRect(origin: .zero, size: size))
+            hint.contentView = makeGlass(content: body, radius: 12, clear: false, textSurface: true,
+                                         interactiveEffect: false, contrastFloor: 0.16)
+            hint.alphaValue = 0
             hoverHint = hint
+            hoverBody = body
             host.addChildWindow(hint, ordered: .above)
+            hint.orderFrontRegardless()
         }
-        hint.setFrame(frame, display: true)
-        hint.contentView?.subviews = [label]
-        hint.orderFrontRegardless()
-    }
-
-    private func dismissHoverHint() {
-        hoverDelay?.invalidate()
-        hoverDelay = nil
-        if let hint = hoverHint {
-            hint.parent?.removeChildWindow(hint)
-            hint.orderOut(nil)
-            hoverHint = nil
-        }
-    }
-
-    func update(snapshot: QuotaSnapshot?, refreshing: Bool, failed: Bool, restored: Bool) {
-        deepSeekMode = false
-        primary = snapshot?.windows.first { $0.minutes == 300 }?.remaining
-        secondary = snapshot?.windows.first { $0.minutes == 10080 }?.remaining
-        if let snapshot {
-            let five = primary.map { "\($0)%" } ?? "不可用"
-            let week = secondary.map { "\($0)%" } ?? "不可用"
-            let time = DateFormatter.localizedString(from: snapshot.observedAt, dateStyle: .short, timeStyle: .short)
-            let note = refreshing ? "更新中，" : failed ? "更新失败，" : restored ? "上次数据，" : ""
-            let details = "5 小时剩余：\(five)\n每周剩余：\(week)"
-            hoverText = note.isEmpty ? details : details + "\n" + note + "更新于 \(time)"
+        hoverBody?.subviews.forEach { $0.removeFromSuperview() }
+        hoverBody?.addSubview(content)
+        if hoverOpen {
+            renderHoverHint(reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         } else {
-            hoverText = refreshing ? "正在读取 Codex 额度…" : "额度暂不可用，点击重试"
+            animateHoverHint(open: true)
         }
+    }
+
+    private func animateHoverHint(open: Bool) {
+        hoverMotion?.invalidate()
+        hoverMotion = nil
+        hoverOpen = open
+        let from = hoverProgress
+        let to: CGFloat = open ? 1 : 0
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let duration = max(0.07, (reduceMotion ? 0.1 : open ? 0.30 : 0.23) * abs(to - from))
+        let start = ProcessInfo.processInfo.systemUptime
+        renderHoverHint(reduceMotion: reduceMotion)
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            let t = GlassMotion.unit((ProcessInfo.processInfo.systemUptime - start) / duration)
+            self.hoverProgress = GlassMotion.mix(from, to, t)
+            self.renderHoverHint(reduceMotion: reduceMotion)
+            if t == 1 {
+                timer.invalidate()
+                self.hoverMotion = nil
+                if !open { self.removeHoverHint() }
+            }
+        }
+        hoverMotion = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func renderHoverHint(reduceMotion: Bool) {
+        guard let hint = hoverHint else { return }
+        let shown = GlassMotion.ease(hoverProgress)
+        let hostOrigin = hint.parent?.frame.origin ?? hoverHostOrigin
+        let travel = reduceMotion ? 0 : hoverTravel * (1 - shown)
+        var frame = hoverFrame.offsetBy(dx: hostOrigin.x - hoverHostOrigin.x,
+                                        dy: hostOrigin.y - hoverHostOrigin.y + travel)
+        if let visible = hint.parent?.screen?.visibleFrame {
+            frame.origin.x = max(visible.minX, min(frame.minX, visible.maxX - frame.width))
+            frame.origin.y = max(visible.minY, min(frame.minY, visible.maxY - frame.height))
+        }
+        if hint.frame.size != frame.size {
+            hint.setFrame(frame, display: true)
+        } else if hint.frame.origin != frame.origin {
+            hint.setFrameOrigin(frame.origin)
+        }
+        hint.alphaValue = shown
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for fill in hoverFills {
+            fill.layer.frame.size.width = fill.width * (reduceMotion ? 1 : shown)
+        }
+        CATransaction.commit()
+    }
+
+    private func hoverIndicators(at now: Date) -> [Indicator] {
+        if !indicators.isEmpty { return indicators }
+        if let codexHover {
+            let periods = [codexHover.five, codexHover.week].compactMap { $0 }.map { window in
+                Indicator.Period(label: window.label, remaining: window.unlimited == true ? nil : window.remaining,
+                                 reset: window.resetCountdown(at: now))
+            }
+            return [.init(provider: .codex, periods: periods, note: codexHover.note)]
+        }
+        if let assistantHover, let assistantProvider {
+            let windows = Array(assistantHover.quota.windows.prefix(8))
+            let groups = windows.reduce(into: [String?]()) { keys, window in
+                if !keys.contains(window.group) { keys.append(window.group) }
+            }
+            let sections = groups.map { group in
+                Indicator.Section(title: group, periods: windows.filter { $0.group == group }.map { window in
+                    Indicator.Period(label: window.title, remaining: window.unlimited ? nil : window.remaining,
+                                     reset: Self.assistantReset(window, at: now))
+                })
+            }
+            return [.init(provider: assistantProvider, periods: [], note: assistantHover.note, sections: sections)]
+        }
+        return [.init(provider: assistantProvider ?? .codex, periods: [], note: emptyQuotaNote ?? hoverText)]
+    }
+
+    private func quotaHint(_ items: [Indicator], maxWidth: CGFloat) -> NSView {
+        let gap: CGFloat = 12
+        let count = CGFloat(items.count)
+        let width = min(items.count == 1 ? 124 : 115, (maxWidth - gap * (count - 1)) / count)
+        let trackHeight: CGFloat = 3
+        let notes = items.map { Self.wrappedNote($0.note, width: width) }
+        let heights = zip(items, notes).map { item, note in
+            let rows = item.periods.count + item.sections.reduce(0) { $0 + $1.periods.count }
+            let groups = item.sections.filter { $0.title?.isEmpty == false }.count
+            return CGFloat(rows * 31 + groups * 16) + (note.map { ceil($0.fittingSize.height) + 3 } ?? 0)
+        }
+        let height = 24 + (heights.max() ?? 0)
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: width * count + gap * (count - 1), height: height))
+
+        for (index, indicator) in items.enumerated() {
+            let x = CGFloat(index) * (width + gap)
+            Self.addHintHeader(indicator.provider.shortTitle, icon: indicator.icon, color: indicator.color,
+                               x: x, width: width, to: content)
+            var y = height - 34
+            func addPeriod(_ period: Indicator.Period) {
+                Self.place(Self.hintLabel(period.label), x: x, y: y, width: width - 34, in: content)
+                let value = Self.hintLabel(period.remaining.map { "\($0)%" } ?? "不限")
+                Self.place(value, x: x + width - 34, y: y, width: 34, alignment: .right, in: content)
+                if let remaining = period.remaining {
+                    let track = NSView(frame: NSRect(x: x, y: y - 5, width: width, height: trackHeight))
+                    track.wantsLayer = true
+                    track.layer?.cornerRadius = trackHeight / 2
+                    track.layer?.backgroundColor = indicator.color.withAlphaComponent(0.22).cgColor
+                    if remaining > 0 {
+                        let fill = CALayer()
+                        fill.frame = CGRect(x: 0, y: 0, width: width * CGFloat(remaining) / 100, height: trackHeight)
+                        fill.cornerRadius = trackHeight / 2
+                        fill.backgroundColor = indicator.color.cgColor
+                        track.layer?.addSublayer(fill)
+                        hoverFills.append((fill, fill.frame.width))
+                    }
+                    content.addSubview(track)
+                }
+                if let countdown = period.reset {
+                    let label = Self.hintLabel(countdown, secondary: true)
+                    label.font = .systemFont(ofSize: 9)
+                    Self.place(label, x: x, y: y - 19, width: width, in: content)
+                }
+                y -= 31
+            }
+
+            for period in indicator.periods { addPeriod(period) }
+            for section in indicator.sections {
+                if let title = section.title, !title.isEmpty {
+                    Self.place(Self.hintLabel(title, secondary: true), x: x, y: y, width: width, in: content)
+                    y -= 16
+                }
+                for period in section.periods { addPeriod(period) }
+            }
+            if let note = notes[index] {
+                let noteHeight = ceil(note.fittingSize.height)
+                note.frame = NSRect(x: x, y: y + 12 - noteHeight, width: width, height: noteHeight)
+                content.addSubview(note)
+            }
+        }
+        return content
+    }
+
+    private func balanceHint(maxWidth: CGFloat) -> NSView {
+        let width = min(168, maxWidth)
+        let amounts = balanceHover.snapshot?.amounts ?? []
+        let note = Self.wrappedNote(balanceHover.note, width: width)
+        let noteHeight = ceil(note?.fittingSize.height ?? 0)
+        let height = 22 + CGFloat(amounts.count) * 34 + noteHeight + 4
+        let content = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        Self.addHintHeader("DeepSeek API 余额", icon: GlassMetrics.symbol("creditcard", label: "余额"), color: .systemIndigo,
+                           x: 0, width: width, to: content)
+        for (index, item) in amounts.enumerated() {
+            let y = height - 52 - CGFloat(index) * 34
+            let prefix = item.currency == "CNY" ? "¥" : item.currency == "USD" ? "$" : ""
+            let value = Self.hintLabel(prefix + item.total)
+            let amountWidth = width - 45
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 22, weight: .semibold)
+            let measured = (value.stringValue as NSString).size(withAttributes: [.font: font]).width
+            let fontSize = measured > amountWidth ? max(9, 22 * amountWidth / measured) : 22
+            value.font = .monospacedDigitSystemFont(ofSize: fontSize, weight: .semibold)
+            value.frame = NSRect(x: 1, y: y, width: amountWidth, height: 28)
+            content.addSubview(value)
+            let badge = NSView(frame: NSRect(x: width - 35, y: y + 7, width: 35, height: 15))
+            badge.wantsLayer = true
+            badge.layer?.cornerRadius = 7.5
+            badge.layer?.backgroundColor = NSColor.systemIndigo.withAlphaComponent(0.14).cgColor
+            let currency = Self.hintLabel(item.currency, secondary: true)
+            currency.font = .monospacedSystemFont(ofSize: 9, weight: .semibold)
+            Self.place(currency, x: 0, y: 0, width: 35, alignment: .center, in: badge)
+            content.addSubview(badge)
+        }
+        if let note {
+            note.frame = NSRect(x: 0, y: 1, width: width, height: noteHeight)
+            content.addSubview(note)
+        }
+        return content
+    }
+
+    private static func addHintHeader(_ name: String, icon: NSImage?, color: NSColor,
+                                      x: CGFloat, width: CGFloat, to content: NSView) {
+        let top = content.bounds.height
+        if let icon {
+            let view = NSImageView(frame: NSRect(x: x, y: top - 15, width: 13, height: 13))
+            view.image = icon
+            view.imageScaling = .scaleProportionallyUpOrDown
+            view.contentTintColor = color
+            content.addSubview(view)
+        }
+        let title = hintLabel(name)
+        title.font = .systemFont(ofSize: 11, weight: .semibold)
+        place(title, x: x + 18, y: top - 16, width: width - 18, in: content)
+    }
+
+    private static func place(_ label: NSTextField, x: CGFloat, y: CGFloat, width: CGFloat,
+                              alignment: NSTextAlignment = .left, in view: NSView) {
+        label.frame = NSRect(x: x, y: y, width: width, height: 14)
+        label.alignment = alignment
+        label.lineBreakMode = .byTruncatingTail
+        view.addSubview(label)
+    }
+
+    private static func wrappedNote(_ text: String?, width: CGFloat) -> NSTextField? {
+        guard let text, !text.isEmpty else { return nil }
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = .systemFont(ofSize: 10)
+        label.textColor = .secondaryLabelColor
+        label.maximumNumberOfLines = 2
+        label.preferredMaxLayoutWidth = width
+        return label
+    }
+
+    func updateMultiple(_ next: [Indicator]) {
+        guard indicators != next else { return }
+        indicators = next
+        deepSeekMode = false
+        hoverText = next.map { indicator in
+            let values = indicator.periods.map { period in
+                period.label + " " + (period.remaining.map { "\($0)%" } ?? "不限")
+            }
+            return ([indicator.provider.shortTitle] + values + [indicator.note].compactMap { $0 }).joined(separator: " · ")
+        }.joined(separator: "\n")
         setAccessibilityLabel(hoverText)
-        if hoverHint != nil { showHoverHint() }
+        if hoverOpen { showHoverHint() }
         needsDisplay = true
     }
 
-    func updateDeepSeek(snapshot: DeepSeekBalance?, refreshing: Bool, error: String?, restored: Bool) {
+    private static func hintLabel(_ text: String, secondary: Bool = false) -> NSTextField {
+        let label = NSTextField(labelWithString: text)
+        label.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        if secondary { label.textColor = .secondaryLabelColor }
+        return label
+    }
+
+    private func dismissHoverHint(animated: Bool = true) {
+        hoverDelay?.invalidate()
+        hoverDelay = nil
+        if !animated {
+            removeHoverHint()
+        } else if hoverOpen {
+            animateHoverHint(open: false)
+        }
+    }
+
+    private func removeHoverHint() {
+        hoverMotion?.invalidate()
+        hoverMotion = nil
+        hoverProgress = 0
+        hoverOpen = false
+        guard let hint = hoverHint else { return }
+        hint.parent?.removeChildWindow(hint)
+        hint.orderOut(nil)
+        hoverFills.removeAll(keepingCapacity: true)
+        hoverBody = nil
+        hoverHint = nil
+    }
+
+    func update(snapshot: QuotaSnapshot?, refreshing: Bool, failed: Bool, restored: Bool) {
+        indicators = []
+        assistantHover = nil
+        assistantProvider = nil
+        deepSeekMode = false
+        let fiveHour = snapshot?.windows.first { $0.minutes == 300 }
+        let weekly = snapshot?.windows.first { $0.minutes == 10080 }
+        primary = fiveHour?.unlimited == true ? nil : fiveHour?.remaining
+        secondary = weekly?.unlimited == true ? nil : weekly?.remaining
+        let displayed = [fiveHour, weekly].compactMap { $0 }
+        if let snapshot, !displayed.isEmpty {
+            let time = DateFormatter.localizedString(from: snapshot.observedAt, dateStyle: .short, timeStyle: .short)
+            let note = refreshing ? "更新中，" : failed ? "更新失败，" : restored ? "上次数据，" : ""
+            let footnote = note.isEmpty ? nil : note + "更新于 \(time)"
+            codexHover = (fiveHour, weekly, footnote)
+            emptyQuotaNote = nil
+            let now = Date()
+            hoverText = displayed.map { window in
+                window.unlimited == true ? window.label + "不限" :
+                    "\(window.label)剩余：\(window.remaining)%" + (window.resetCountdown(at: now).map { "，" + $0 } ?? "")
+            }.joined(separator: "\n")
+            if let footnote { hoverText += "\n" + footnote }
+        } else {
+            codexHover = nil
+            hoverText = refreshing ? "正在读取 Codex 额度…" : "额度暂不可用，点击重试"
+            emptyQuotaNote = hoverText
+        }
+        setAccessibilityLabel(hoverText)
+        if hoverOpen { showHoverHint() }
+        needsDisplay = true
+    }
+
+    func updateDeepSeek(snapshot: DeepSeekBalance?, refreshing: Bool, error: String?, restored: Bool,
+                        needsAuthorization: Bool = false) {
+        indicators = []
+        assistantHover = nil
+        assistantProvider = nil
         deepSeekMode = true
+        codexHover = nil
         balanceGlyph = snapshot?.symbol ?? "DS"
         balanceWarning = error != nil || snapshot?.available == false
         if let snapshot {
             let time = DateFormatter.localizedString(from: snapshot.observedAt, dateStyle: .short, timeStyle: .short)
-            let note = refreshing ? "更新中" : error != nil ? "更新失败" : restored ? "上次数据" : "更新于"
-            hoverText = "DeepSeek 余额：\(snapshot.summary)\n\(note) \(time)"
-            if snapshot.available == false { hoverText += "\n余额不可用于调用" }
+            let note = refreshing ? "更新中" : needsAuthorization ? "右键刷新 · 上次"
+                : error != nil ? "更新失败" : restored ? "上次数据" : "更新于"
+            let status = (snapshot.available ? "" : "余额不可用于调用 · ") + note + " " + time
+            balanceHover = (snapshot, status)
+            hoverText = "DeepSeek 余额：\(snapshot.summary)\n\(status)"
         } else {
-            hoverText = refreshing ? "正在读取 DeepSeek 余额…" : (error ?? "DeepSeek 余额暂不可用")
+            let status = refreshing ? "正在读取余额…"
+                : error ?? (needsAuthorization ? "右键圆环刷新，按提示授权" : "暂时读不到余额")
+            balanceHover = (nil, status)
+            hoverText = "DeepSeek 余额 · " + status
         }
         setAccessibilityLabel(hoverText)
-        if hoverHint != nil { showHoverHint() }
+        if hoverOpen { showHoverHint() }
+        needsDisplay = true
+    }
+
+    static func assistantReset(_ entry: AssistantQuota.Window, at now: Date) -> String? {
+        if let reset = entry.reset, let minutes = entry.minutes {
+            return QuotaWindow(["usedPercent": 100 - entry.remaining, "windowDurationMins": minutes,
+                                "resetsAt": reset.timeIntervalSince1970])?.resetCountdown(at: now)
+        }
+        if let reset = entry.reset, reset > now {
+            return reset.formatted(date: .abbreviated, time: .shortened) + " 重置"
+        }
+        return entry.resetLabel
+    }
+
+    func updateAssistant(provider: QuotaProvider, quota: AssistantQuota?, loading: Bool, status: String?) {
+        indicators = []
+        deepSeekMode = false
+        assistantProvider = provider
+        codexHover = nil
+        let focused = quota?.featured ?? []
+        let limited = focused.filter { !$0.unlimited }
+        primary = limited.first { $0.minutes == 300 }?.remaining
+            ?? limited.first { $0.minutes == nil }?.remaining
+        secondary = limited.first { $0.minutes == 10_080 }?.remaining
+        if let quota {
+            let time = quota.observed.formatted(date: .omitted, time: .shortened)
+            let note = loading ? "正在刷新 · 上次读取 \(time)" : status.map { _ in "上次读取 \(time)" }
+            assistantHover = (quota, note)
+            emptyQuotaNote = nil
+            hoverText = provider.title + "\n" + focused.map { entry in
+                (entry.unlimited ? "\(entry.title)不限" : "\(entry.title)剩余 \(entry.remaining)%")
+                    + (Self.assistantReset(entry, at: Date()).map { " · " + $0 } ?? "")
+            }.joined(separator: "\n") + (note.map { "\n" + $0 } ?? "")
+        } else {
+            assistantHover = nil
+            let note = loading ? "正在读取…" : status ?? "点击刷新"
+            emptyQuotaNote = note
+            hoverText = provider.title + "\n" + note
+        }
+        setAccessibilityLabel(hoverText)
+        if hoverOpen { showHoverHint() }
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
         let center = NSPoint(x: bounds.midX, y: bounds.midY)
+        if !indicators.isEmpty {
+            let centers: [NSPoint]
+            if indicators.count == 2 {
+                centers = [NSPoint(x: center.x - 6, y: center.y), NSPoint(x: center.x + 6, y: center.y)]
+            } else {
+                centers = [NSPoint(x: center.x - 5, y: center.y + 5), NSPoint(x: center.x + 5, y: center.y + 5),
+                           NSPoint(x: center.x, y: center.y - 5)]
+            }
+            for (item, point) in zip(indicators, centers) {
+                let radius: CGFloat = 3.5
+                let track = NSBezierPath(ovalIn: NSRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2))
+                track.lineWidth = 1.25
+                item.color.withAlphaComponent(0.3).setStroke()
+                track.stroke()
+                if let remaining = item.remaining, remaining > 0 {
+                    let arc = NSBezierPath()
+                    arc.appendArc(withCenter: point, radius: radius, startAngle: 90,
+                                  endAngle: 90 - 3.6 * CGFloat(remaining), clockwise: true)
+                    arc.lineWidth = 1.25
+                    arc.lineCapStyle = .round
+                    item.color.setStroke()
+                    arc.stroke()
+                } else if item.periods.contains(where: { $0.remaining == nil }) {
+                    item.color.withAlphaComponent(0.85).setFill()
+                    NSBezierPath(ovalIn: NSRect(x: point.x - 1, y: point.y - 1, width: 2, height: 2)).fill()
+                }
+            }
+            return
+        }
         if deepSeekMode {
             let glyph = balanceGlyph as NSString
             let font = NSFont.systemFont(ofSize: balanceGlyph.count > 1 ? 9 : 15, weight: .semibold)
@@ -388,11 +899,12 @@ final class QuotaButton: NSButton {
             glyph.draw(at:NSPoint(x:center.x-size.width/2,y:center.y-size.height/2),withAttributes:attrs)
             return
         }
-        func ring(radius: CGFloat, remaining: Int?) {
+        func ring(radius: CGFloat, remaining: Int?, period: String) {
             let track = NSBezierPath()
             track.appendArc(withCenter: center, radius: radius, startAngle: 0, endAngle: 360)
             track.lineWidth = 2
-            NSColor.labelColor.withAlphaComponent(0.17).setStroke()
+            let accent = noticeAccent.flatMap { $0.period == period ? $0.color : nil }
+            (accent ?? NSColor.labelColor).withAlphaComponent(accent == nil ? 0.17 : 0.30).setStroke()
             track.stroke()
             guard let remaining, remaining > 0 else { return }
             let arc = NSBezierPath()
@@ -400,12 +912,23 @@ final class QuotaButton: NSButton {
                           endAngle: 90 - 360 * CGFloat(remaining) / 100, clockwise: true)
             arc.lineWidth = 2
             arc.lineCapStyle = .round
-            let color: NSColor = remaining <= 20 ? .systemOrange : .labelColor
+            let color: NSColor = accent ?? (remaining <= 20 ? .systemOrange : .labelColor)
             color.withAlphaComponent(0.8).setStroke()
             arc.stroke()
         }
-        ring(radius: 10, remaining: primary)
-        ring(radius: 6.5, remaining: secondary)
+        if let assistantProvider {
+            if let primary { ring(radius: 10, remaining: primary, period: "5 小时") }
+            if let secondary { ring(radius: primary == nil ? 10 : 6.5, remaining: secondary, period: "每周") }
+            let agent: CompanionAgent = assistantProvider == .antigravity ? .antigravity : .gemini
+            if let image = agent.icon {
+                image.draw(in: NSRect(x: center.x - 3.6, y: center.y - 3.6, width: 7.2, height: 7.2),
+                           from: .zero, operation: .sourceOver, fraction: 0.95)
+            }
+            return
+        }
+        if let primary { ring(radius: 10, remaining: primary, period: "5 小时") }
+        if let secondary { ring(radius: primary == nil ? 10 : 6.5, remaining: secondary, period: "每周") }
+        if codexHover == nil { ring(radius: 10, remaining: nil, period: "额度") }
         let diamond = NSBezierPath()
         diamond.move(to: NSPoint(x: center.x, y: center.y + 2.3))
         diamond.line(to: NSPoint(x: center.x + 2.3, y: center.y))
