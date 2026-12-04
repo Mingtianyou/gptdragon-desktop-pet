@@ -2,6 +2,18 @@
 
 Perch 是一只驻留桌面的助手。它能显示 Codex 的任务状态，提醒审批和提问，查看额度，控制 Apple Music，以及暂存文件。公开版默认使用莹莹和她的应用图标。可以切换到原创小光团，也可以导入角色包。
 
+## 安装莹莹版
+
+Apple 芯片 Mac 需要 Xcode 命令行工具及 macOS 26 SDK 或更新版本。首次安装工具可以运行 `xcode-select --install`。
+
+在终端运行下面一条命令。随后会校验安装助手，下载版本对应的源码和约 531 MB 的莹莹素材，在本机编译并打开 `~/Applications/Perch.app`。
+
+```bash
+perch_installer=$(mktemp -t perch-install) && curl -fsSL https://github.com/Mingtianyou/gptdragon-desktop-pet/releases/download/v0.9.53/Perch-Install.sh -o "$perch_installer" && printf '%s  %s\n' 68dbc452c560bf9f5f9c28301bef357df27b60e5c79754d2ea78aed8c032dfbe "$perch_installer" | shasum -a 256 -c - && bash "$perch_installer"
+```
+
+安装助手可以在现有 macOS 安全设置下运行。打开后可以在「桌宠设置 → 数据 → 连接自检与授权」连接 Codex 的桌面审批。[安装助手源码](tools/install.sh) · [Perch 0.9.53 发布页](https://github.com/Mingtianyou/gptdragon-desktop-pet/releases/tag/v0.9.53)
+
 ## 从源码构建
 
 用 Apple 芯片 Mac 和带 macOS 26 SDK 或更新 SDK 的 Xcode 命令行工具构建。下载[莹莹素材包](https://github.com/Mingtianyou/gptdragon-desktop-pet/releases/download/v0.9.53/Perch-Yingying-assets.zip)，将 ZIP 放在源码根目录。构建时会自动校验包的 SHA-256。
