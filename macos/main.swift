@@ -41,7 +41,7 @@ enum PetCharacter: Equatable {
     var title: String {
         switch self {
         case .dragon: return "龙娘"
-        case .jiyingying: return AppEdition.isPublic ? "莹莹" : "季莹莹"
+        case .jiyingying: return "莹莹"
         case .bundledPack(let pack), .imported(let pack): return pack.title
         }
     }
