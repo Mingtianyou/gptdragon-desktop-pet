@@ -7,9 +7,16 @@ enum MusicQueueSnapshot: Equatable {
     case sidebarClosed
     case unavailable
     case empty
+    struct Item: Equatable {
+        let title: String
+        let trackID: UInt64?
+        let playlistItemID: UInt64?
+    }
+    case saved([Item])
     case upcoming([String])
 
     var entries: [String] {
+        if case .saved(let items) = self { return items.map(\.title) }
         if case .upcoming(let entries) = self { return entries }
         return []
     }
@@ -18,11 +25,7 @@ enum MusicQueueSnapshot: Equatable {
 // Music writes shuffle and Play Next changes to its playback queue file.
 // It advances the current item separately, so anchor each read to live playback.
 struct SavedMusicQueue {
-    private struct Entry {
-        let title: String
-        let trackID: UInt64?
-        let playlistItemID: UInt64?
-    }
+    private typealias Entry = MusicQueueSnapshot.Item
 
     private let playlistID: UInt64
     private let rows: [Entry]
@@ -64,11 +67,11 @@ struct SavedMusicQueue {
         let ids = rows.indices.filter { rows[$0].trackID == track || rows[$0].playlistItemID == track }
         let candidates = ids.isEmpty ? rows.indices.filter { rows[$0].title == playback.title } : ids
         guard candidates.count == 1, let index = candidates.first, rows[index].title == playback.title else { return nil }
-        let next = Array(rows.dropFirst(index + 1).prefix(limit).map(\.title))
+        let next = Array(rows.dropFirst(index + 1).prefix(limit))
         // The live queue can include the next repeat beyond the saved segment.
         // Keep the fallback for short tails without discarding longer saved tails.
-        guard !next.isEmpty, !repeats || next.count >= min(limit, minimumRepeatEntries) else { return nil }
-        return .upcoming(next)
+        if next.isEmpty { return repeats ? nil : .empty }
+        return .saved(next)
     }
 
     private static func id(_ value: Any?) -> UInt64? {
@@ -120,7 +123,8 @@ final class MusicQueueReader {
             defer { try? handle.close() }
             guard let data = try? handle.read(upToCount: stamp.size + 1), data.count == stamp.size,
                   FileStamp(at: queueFile) == stamp else { return nil }
-            cachedQueue = (stamp, SavedMusicQueue(data: data))
+            guard let parsed = SavedMusicQueue(data: data) else { cachedQueue = nil; return nil }
+            cachedQueue = (stamp, parsed)
         }
         return cachedQueue?.queue?.upcoming(for: playback, limit: Self.savedLimit,
                                            minimumRepeatEntries: Self.accessibilityLimit)
@@ -153,6 +157,79 @@ final class MusicQueueReader {
             }
             DispatchQueue.main.async { completion(snapshot) }
         }
+    }
+
+    // The Music queue is an ordered AX table. Only confirm a row in that
+    // table, after checking the live player, the item and the focused window.
+    func choose(_ index: Int, snapshot: MusicQueueSnapshot, playback: MusicPlayback,
+                completion: @escaping (Bool) -> Void) {
+        guard snapshot.entries.indices.contains(index), AXIsProcessTrusted(),
+              let player = NSRunningApplication.runningApplications(withBundleIdentifier: Self.bundleID).first
+        else { completion(false); return }
+        let pid = player.processIdentifier
+        worker.async {
+            let app = Self.accessibleApp(pid)
+            if Self.queuePanel(in: Self.windows(of: app)) == nil,
+               Self.openQueue(in: Self.windows(of: app)) { Thread.sleep(forTimeInterval: 0.35) }
+            let ok = self.selectRow(app: app, pid: pid, index: index, snapshot: snapshot, playback: playback)
+            DispatchQueue.main.async { completion(ok) }
+        }
+    }
+
+    private func selectRow(app: AXUIElement, pid: pid_t, index: Int, snapshot: MusicQueueSnapshot,
+                           playback: MusicPlayback) -> Bool {
+        guard let window = Self.windows(of: app).first(where: { Self.queuePanel(in: [$0]) != nil }),
+              Self.attribute(window, kAXMinimizedAttribute) as? Bool != true,
+              let panel = Self.queuePanel(in: [window]),
+              let table = Self.find(in: Self.children(panel), matching: { Self.string($0,kAXRoleAttribute) == kAXTableRole }),
+              let rows = Self.attribute(table, kAXRowsAttribute) as? [AXUIElement], rows.count <= Self.scanLimit else { return false }
+        let titles = snapshot.entries
+        let name = titles[index]
+        guard titles.filter({ $0 == name }).count == 1 else { return false }
+        let targetID: UInt64?
+        if case .saved(let items) = snapshot {
+            guard let id = items[index].trackID, id != UInt64(playback.trackID, radix: 16),
+                  items.filter({ $0.trackID == id }).count == 1 else { return false }
+            targetID = id
+        } else { targetID = nil }
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        var offset = -1
+        for row in rows {
+            guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
+            switch Self.classify(row, includeTrackTitle: offset >= 0) {
+            case .upcomingHeader: offset = 0
+            case .track(let label) where offset >= 0:
+                let expected = titles[offset].split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                guard !expected.isEmpty, label == expected || label.hasPrefix(expected + " ") else { return false }
+                if offset < index { offset += 1; continue }
+                guard case .playback(let live) = MusicMonitor.readMusic(), live.trackID == playback.trackID,
+                      live.playlistID == playback.playlistID else { return false }
+                if targetID != nil && readSavedQueue(for: live) != snapshot { return false }
+                guard AXUIElementSetAttributeValue(table,kAXSelectedRowsAttribute as CFString,[row] as CFArray) == .success,
+                      AXUIElementSetAttributeValue(table,kAXFocusedAttribute as CFString,kCFBooleanTrue) == .success else { return false }
+                Thread.sleep(forTimeInterval: 0.08)
+                guard Self.classify(row,includeTrackTitle:true) == .track(label),
+                      Self.attribute(row,kAXSelectedAttribute) as? Bool == true,
+                      let selected = Self.attribute(table,kAXSelectedRowsAttribute) as? [AXUIElement],
+                      selected.count == 1, CFEqual(selected[0],row),
+                      NSRunningApplication(processIdentifier:pid)?.bundleIdentifier == Self.bundleID,
+                      let down = CGEvent(keyboardEventSource:nil,virtualKey:36,keyDown:true),
+                      let up = CGEvent(keyboardEventSource:nil,virtualKey:36,keyDown:false),
+                      let focused = Self.attribute(app,kAXFocusedUIElementAttribute), CFEqual(focused,table) else { return false }
+                down.flags = []; up.flags = []
+                down.postToPid(pid); up.postToPid(pid)
+                for delay in [0.22, 0.38, 0.7, 1.0] {
+                    Thread.sleep(forTimeInterval: delay)
+                    guard case .playback(let after) = MusicMonitor.readMusic(), after.trackID != live.trackID else { continue }
+                    if let targetID { return UInt64(after.trackID, radix:16) == targetID }
+                    return name == after.title || name.hasPrefix(after.title + " ")
+                }
+                return false
+            case .historyHeader, .other: if offset >= 0 { return false }
+            default: break
+            }
+        }
+        return false
     }
 
     func showAccessibilitySettings() {

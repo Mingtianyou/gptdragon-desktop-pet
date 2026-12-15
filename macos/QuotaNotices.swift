@@ -8,6 +8,13 @@ struct QuotaNotice: Equatable {
 
     let period: String
     let kind: Kind
+    let provider: String?
+
+    init(period: String, kind: Kind, provider: String? = nil) {
+        self.period = period
+        self.kind = kind
+        self.provider = provider
+    }
 
     var isReset: Bool { kind == .reset }
 
@@ -33,57 +40,99 @@ struct QuotaNotice: Equatable {
 
 struct QuotaNoticeTracker {
     private struct Reading {
-        let window: QuotaWindow
+        let remaining: Int
+        let reset: Date?
         let observedAt: Date
         let lowestWarning: Int?
     }
 
-    private var readings: [Int: Reading] = [:]
+    private var readings: [String: Reading] = [:]
 
     mutating func observe(_ snapshot: QuotaSnapshot, at now: Date, notify: Bool = true) -> [QuotaNotice] {
         let fresh = notify && abs(now.timeIntervalSince(snapshot.observedAt)) <= 120
         var notices: [QuotaNotice] = []
         for window in snapshot.windows where window.unlimited != true && [300, 10080].contains(window.minutes) {
-            let threshold = [5, 20].first { window.remaining <= $0 }
-            let previous = readings[window.minutes]
-            if let previous, previous.observedAt >= snapshot.observedAt { continue }
-            var lowestWarning = previous?.lowestWarning ?? (previous == nil ? threshold : nil)
-            if let previous {
-                let oldReset = previous.window.reset
-                let crossedReset = oldReset.map { $0 <= snapshot.observedAt } == true
-                let reset = crossedReset && (window.reset.map { $0 > snapshot.observedAt }
-                    ?? (window.remaining > previous.window.remaining))
-                if reset {
-                    lowestWarning = threshold
-                    if fresh, let oldReset, snapshot.observedAt.timeIntervalSince(oldReset) <= 180 {
-                        notices.append(QuotaNotice(period: window.label, kind: .reset))
-                    }
-                } else if !crossedReset, let threshold, threshold < (lowestWarning ?? 101),
-                          previous.window.remaining > threshold {
-                    lowestWarning = threshold
-                    if fresh {
-                        notices.append(QuotaNotice(period: window.label,
-                                                   kind: .low(threshold: threshold, remaining: window.remaining)))
-                    }
-                }
+            if let notice = observeWindow(key: "m:\(window.minutes)", label: window.label, provider: nil,
+                                          remaining: window.remaining, reset: window.reset,
+                                          observedAt: snapshot.observedAt, fresh: fresh) {
+                notices.append(notice)
             }
-            readings[window.minutes] = Reading(window: window, observedAt: snapshot.observedAt, lowestWarning: lowestWarning)
         }
         return notices
+    }
+
+    mutating func observe(_ quota: AssistantQuota, provider: String, at now: Date, notify: Bool = true) -> [QuotaNotice] {
+        let fresh = notify && abs(now.timeIntervalSince(quota.observed)) <= 120
+        var notices: [QuotaNotice] = []
+        for window in quota.featured where !window.unlimited {
+            let key = "\(window.group ?? "")|\(window.title)"
+            if let notice = observeWindow(key: key, label: window.title, provider: provider,
+                                          remaining: window.remaining, reset: window.reset,
+                                          observedAt: quota.observed, fresh: fresh) {
+                notices.append(notice)
+            }
+        }
+        return notices
+    }
+
+    private mutating func observeWindow(key: String, label: String, provider: String?,
+                                        remaining: Int, reset: Date?, observedAt: Date,
+                                        fresh: Bool) -> QuotaNotice? {
+        let threshold = [5, 20].first { remaining <= $0 }
+        let previous = readings[key]
+        if let previous, previous.observedAt >= observedAt { return nil }
+        var lowestWarning = previous?.lowestWarning ?? (previous == nil ? threshold : nil)
+        var notice: QuotaNotice?
+        if let previous {
+            let oldReset = previous.reset
+            let crossedReset = oldReset.map { $0 <= observedAt } == true
+            let jumpedBackFull = remaining == 100 && previous.remaining <= 85 &&
+                (reset == nil || oldReset == nil || reset! > oldReset!.addingTimeInterval(300))
+            let didReset = (crossedReset && (reset.map { $0 > observedAt } ?? (remaining > previous.remaining))) || jumpedBackFull
+            if didReset {
+                lowestWarning = threshold
+                let withinWindow = oldReset.map { observedAt.timeIntervalSince($0) <= 600 } ?? true
+                if fresh && (withinWindow || jumpedBackFull) {
+                    notice = QuotaNotice(period: label, kind: .reset, provider: provider)
+                }
+            } else if !crossedReset, let threshold, threshold < (lowestWarning ?? 101),
+                      previous.remaining > threshold {
+                lowestWarning = threshold
+                if fresh {
+                    notice = QuotaNotice(period: label,
+                                         kind: .low(threshold: threshold, remaining: remaining),
+                                         provider: provider)
+                }
+            }
+        }
+        readings[key] = Reading(remaining: remaining, reset: reset, observedAt: observedAt, lowestWarning: lowestWarning)
+        return notice
     }
 }
 
 struct QuotaResetSchedule {
     private var attempts: [Date: (count: Int, time: Date)] = [:]
+    private static let retryDelays: [TimeInterval] = [8, 15, 30, 60, 120]
 
-    mutating func dates(in snapshot: QuotaSnapshot?, at now: Date) -> [Date: Date] {
-        attempts = attempts.filter { now.timeIntervalSince($0.key) < 180 }
+    mutating func dates(in snapshot: QuotaSnapshot?) -> [Date: Date] {
         let resets = Set(snapshot?.windows.compactMap { [300, 10080].contains($0.minutes) ? $0.reset : nil } ?? [])
+        return schedule(for: resets)
+    }
+
+    mutating func dates(in quota: AssistantQuota?) -> [Date: Date] {
+        let resets = Set(quota?.featured.compactMap { !$0.unlimited ? $0.reset : nil } ?? [])
+        return schedule(for: resets)
+    }
+
+    private mutating func schedule(for resets: Set<Date>) -> [Date: Date] {
+        attempts = attempts.filter { resets.contains($0.key) }
         return resets.reduce(into: [:]) { dates, reset in
-            guard now.timeIntervalSince(reset) < 120 else { return }
-            let attempt = attempts[reset]
-            guard (attempt?.count ?? 0) < 3 else { return }
-            dates[reset] = max(reset.addingTimeInterval(3), attempt?.time.addingTimeInterval(25) ?? .distantPast)
+            if let attempt = attempts[reset] {
+                let delay = Self.retryDelays[min(attempt.count - 1, Self.retryDelays.count - 1)]
+                dates[reset] = attempt.time.addingTimeInterval(delay)
+            } else {
+                dates[reset] = reset
+            }
         }
     }
 
@@ -151,6 +200,7 @@ final class QuotaNoticeOverlay {
         period.alignment = .center
         period.lineBreakMode = .byClipping
         periodBadge.addSubview(period)
+        icon.wantsLayer = true
         for view in [icon, text, periodBadge] { content.addSubview(view) }
         railRing.isHidden = true
         railRing.image = NSImage(systemSymbolName: "circle.dashed", accessibilityDescription: nil)?
@@ -172,9 +222,10 @@ final class QuotaNoticeOverlay {
             NSAttributedString.Key.font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
             .foregroundColor: notice.accent
         ] as [NSAttributedString.Key: Any]
+        let prefix = notice.provider.map { $0 + " " } ?? ""
         switch notice.kind {
         case .reset:
-            label.append(NSAttributedString(string: "额度已重置", attributes: neutral))
+            label.append(NSAttributedString(string: "\(prefix)额度已重置", attributes: neutral))
             text.attributedStringValue = label
             let titleWidth = ceil(label.size().width) + 4
             period.stringValue = notice.period
@@ -188,8 +239,19 @@ final class QuotaNoticeOverlay {
             text.frame = NSRect(x: 34, y: 9, width: titleWidth, height: 16)
             periodBadge.frame = NSRect(x: badgeX, y: 6, width: badgeWidth, height: 22)
             period.frame = NSRect(x: 3, y: 3, width: badgeWidth - 6, height: 16)
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion, let layer = icon.layer {
+                layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+                layer.position = CGPoint(x: icon.frame.midX, y: icon.frame.midY)
+                let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+                spin.fromValue = 0.0
+                spin.toValue = -Double.pi * 2
+                spin.duration = 0.65
+                spin.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                layer.removeAnimation(forKey: "quotaResetSpin")
+                layer.add(spin, forKey: "quotaResetSpin")
+            }
         case .low(_, let remaining):
-            label.append(NSAttributedString(string: "\(notice.period)额度剩余 ", attributes: neutral))
+            label.append(NSAttributedString(string: "\(prefix)\(notice.period)额度剩余 ", attributes: neutral))
             label.append(NSAttributedString(string: "\(remaining)%", attributes: highlighted))
             text.attributedStringValue = label
             width = 24 + ceil(label.size().width) + 4

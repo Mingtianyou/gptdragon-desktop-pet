@@ -28,7 +28,7 @@ struct ReleaseVersion: Comparable, Equatable {
 struct DownloadRelease: Equatable {
     static let repository = "Mingtianyou/gptdragon-desktop-pet"
     static let tag = "macos-stable"
-    static let packageLimit: Int64 = 1024 * 1024 * 1024
+    static let packageLimit: Int64 = 2 * 1024 * 1024 * 1024
     static let feedURL = URL(string: "https://api.github.com/repos/\(repository)/releases/tags/\(tag)")!
     let version: String
     let fileName: String
@@ -55,9 +55,10 @@ struct DownloadRelease: Equatable {
         guard !feed.draft, !feed.prerelease, feed.tag_name == tag else {
             throw DownloadUpdateError.invalidRelease
         }
-        let prefix = "GPTDragon-macos-arm64-"
+        let prefixes = ["Perch-macos-arm64-", "GPTDragon-macos-arm64-"]
         var candidates: [Self] = []
-        for asset in feed.assets where asset.name.hasPrefix(prefix) && asset.name.hasSuffix(".zip") {
+        for asset in feed.assets where asset.name.hasSuffix(".zip") {
+            guard let prefix = prefixes.first(where: { asset.name.hasPrefix($0) }) else { continue }
             let version = String(asset.name.dropFirst(prefix.count).dropLast(4))
             guard let parsed = ReleaseVersion(version), parsed > installed,
                   (1...packageLimit).contains(asset.size), let digest = asset.digest,

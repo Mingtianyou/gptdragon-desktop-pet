@@ -1,6 +1,9 @@
 import AppKit
 import Foundation
 import Darwin
+#if PERCH_SPARKLE
+import Sparkle
+#endif
 
 final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let limit: Int64
@@ -33,6 +36,7 @@ final class UpdateTransfer: NSObject, URLSessionDataDelegate, @unchecked Sendabl
             configuration.urlCredentialStorage = nil
             configuration.timeoutIntervalForRequest = 30
             configuration.timeoutIntervalForResource = destination == nil ? 30 : 30 * 60
+            SystemProxyConfig.apply(to: configuration)
             let session = URLSession(configuration: configuration, delegate: transfer, delegateQueue: nil)
             var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
             request.setValue("GPTDragon-macOS", forHTTPHeaderField: "User-Agent")
@@ -103,6 +107,9 @@ final class GitHubUpdater {
             return label != nil
         }
     }
+    #if PERCH_SPARKLE
+    private lazy var installer = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
+    #endif
     private let installed: ReleaseVersion
     private var timer: Timer?
     private var checking = false
@@ -116,9 +123,22 @@ final class GitHubUpdater {
         installed = ReleaseVersion(version, installed: true) ?? ReleaseVersion("0.0.0")!
     }
 
+    private let lastAttemptKey = "lastAutomaticReleaseCheck"
+    private let lastOfferKey = "verifiedReleaseFeed"
+    private let day: TimeInterval = 86400
+
     func start() {
         guard timer == nil else { return }
-        let timer = Timer(fire: Date().addingTimeInterval(12), interval: 6 * 60 * 60,
+        let defaults = UserDefaults.standard
+        if let bytes = defaults.data(forKey: lastOfferKey),
+           let restored = try? DownloadRelease.select(bytes, installed: installed) {
+            offer = restored
+            state = .available(restored.version)
+        }
+        let now = Date()
+        let last = defaults.object(forKey: lastAttemptKey) as? Date ?? .distantPast
+        let next = last > now ? now : last.addingTimeInterval(day)
+        let timer = Timer(fire: max(now.addingTimeInterval(12), next), interval: day,
                           repeats: true) { [weak self] _ in
             Task { @MainActor in self?.check() }
         }
@@ -128,9 +148,18 @@ final class GitHubUpdater {
     }
 
     func check(manual: Bool = false) {
-        if case .downloaded = state { return activate() }
+        if case .downloaded = state { if manual { activate() }; return }
         guard !checking else { return }
         if case .downloading = state { return }
+        if !manual {
+            let now = Date()
+            let last = UserDefaults.standard.object(forKey: lastAttemptKey) as? Date ?? .distantPast
+            if last <= now && now.timeIntervalSince(last) < day {
+                timer?.fireDate = last.addingTimeInterval(day)
+                return
+            }
+            UserDefaults.standard.set(now, forKey: lastAttemptKey)
+        }
         checking = true
         let token = generation
         Task { [weak self] in
@@ -139,6 +168,7 @@ final class GitHubUpdater {
                 let bytes = try await UpdateTransfer.load(DownloadRelease.feedURL, limit: 1024 * 1024)
                 guard let self, self.generation == token else { return }
                 let next = try DownloadRelease.select(bytes, installed: self.installed)
+                UserDefaults.standard.set(next == nil ? nil : bytes, forKey: self.lastOfferKey)
                 self.offer = next
                 self.state = next.map { .available($0.version) } ?? .hidden
                 if manual { self.checked?(next.map { "可下载新版 \($0.version)" } ?? "当前已是最新发布版本") }
@@ -155,6 +185,10 @@ final class GitHubUpdater {
             return
         }
         guard state.acceptsClick, let offer else { return }
+        #if PERCH_SPARKLE
+        // Daily discovery remains on GitHub. Only an explicit click starts the installer.
+        installer.checkForUpdates(nil)
+        #else
         generation = UUID()
         state = .downloading
         Task { [weak self] in
@@ -168,6 +202,7 @@ final class GitHubUpdater {
                 self?.state = .retry(offer.version)
             }
         }
+    #endif
     }
 
     private nonisolated static func download(_ release: DownloadRelease) async throws -> URL {

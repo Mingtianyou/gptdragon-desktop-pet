@@ -60,6 +60,7 @@ final class ActivityPanel: NSViewController {
     var taskActions: ((String) -> NSMenu?)?
     var didRequestFiles: ((UUID) -> Void)?
     var didRequestHandoffFiles: ((String, UUID) -> Void)?
+    var didSaveFileToShelf: ((URL) -> Void)?
     var didResize: ((Bool) -> Void)?
 
     init(_ page: Page) {
@@ -85,13 +86,11 @@ final class ActivityPanel: NSViewController {
 
         let title: String
         switch page {
-        case .activity: title = "Codex 活动"
+        case .activity: title = "任务活动"
         case .native: title = "在原版 Mini 中继续"
         }
         let heading = caption(title, size: 15, weight: .semibold, color: .labelColor)
         if page == .activity {
-            let button = NSButton(title: "新建", target: self, action: #selector(newDraft))
-            button.bezelStyle = .inline
             let review = NSButton(image: NSImage(systemSymbolName: "checkmark.shield", accessibilityDescription: "审批与提问") ?? NSImage(),
                                   target: self, action: #selector(openApprovals(_:)))
             review.isBordered = false
@@ -107,7 +106,7 @@ final class ActivityPanel: NSViewController {
             handoff.isBordered = false
             handoff.toolTip = "生成交接包"
             handoff.setAccessibilityLabel("生成交接包")
-            let header = NSStackView(views: [heading, NSView(), documents, handoff, review, button])
+            let header = NSStackView(views: [heading, NSView(), documents, handoff, review])
             header.spacing = 6
             add(header)
             approvalNotice.isHidden = true
@@ -152,29 +151,76 @@ final class ActivityPanel: NSViewController {
         return true
     }
 
-    func update(_ chats: [ChatActivity], note: String, companionTasks: [CompanionTask] = []) {
+    func update(_ chats: [ChatActivity], note: String, companionTasks: [CompanionTask] = [],
+                recentCompanions: [CompanionTask] = []) {
         guard page == .activity else { return }
         _ = view
         currentChats = Array(chats.prefix(7))
         for child in body.arrangedSubviews { body.removeArrangedSubview(child); child.removeFromSuperview() }
         addLine(note, to: body)
-        for task in companionTasks.prefix(4) {
+        let activeIDs = Set(companionTasks.map(\.id))
+        let historyCompanions = recentCompanions.filter { !activeIDs.contains($0.id) }
+        let hasMultipleSources = !companionTasks.isEmpty || !historyCompanions.isEmpty
+        var remaining = 8
+        // 1. Active companion tasks (Antigravity / Gemini / DSH)
+        for task in companionTasks.prefix(4) where remaining > 0 {
             let row = ProcessCapsule(frame: .zero)
             row.pillBackground = true
             row.set(title: task.title, phase: task.phase, symbol: task.agent.symbol, extra: 0)
             row.setProviderIcon(task.agent.icon)
+            row.setSourceAccent(task.agent.accentColor)
             row.onOpen = { [weak self] in self?.didChooseChat?(task.id) }
             row.heightAnchor.constraint(equalToConstant: 38).isActive = true
             add(row, to: body)
+            remaining -= 1
         }
-        for chat in currentChats.prefix(max(0, 7 - companionTasks.prefix(4).count)) {
-            let status = chat.turn?.status
-            let phase = status == .inProgress ? (chat.stage?.label ?? "思考中") : (status?.label ?? "最近对话")
+        // 2. Active Codex chats
+        let activeCodex = currentChats.filter { $0.turn?.status == .inProgress }
+        for chat in activeCodex where remaining > 0 {
+            let phase = chat.stage?.label ?? "思考中"
             let row = ProcessCapsule(frame: .zero)
             row.pillBackground = true
-            row.set(title: chat.title, phase: phase, symbol: status?.symbol ?? "bubble.left", extra: 0)
+            row.set(title: chat.title, phase: phase, symbol: chat.turn?.status.symbol ?? "waveform.path", extra: 0)
+            if hasMultipleSources {
+                row.setProviderIcon(ProviderIcon.codex)
+                row.setSourceAccent(.secondaryLabelColor)
+            }
             row.onOpen = { [weak self] in self?.didChooseChat?(chat.id) }
-            if status == .inProgress { row.contextMenu = { [weak self] in self?.taskActions?(chat.id) } }
+            row.contextMenu = { [weak self] in self?.taskActions?(chat.id) }
+            row.heightAnchor.constraint(equalToConstant: 38).isActive = true
+            add(row, to: body)
+            remaining -= 1
+        }
+        // 3. Unified recent records (Codex + Antigravity + Gemini interleaved cleanly in one shared list)
+        enum RecentEntry { case codex(ChatActivity), companion(CompanionTask) }
+        let idleCodex = currentChats.filter { $0.turn?.status != .inProgress }
+        var merged: [RecentEntry] = []
+        let maxPairs = max(idleCodex.count, historyCompanions.count)
+        for idx in 0..<maxPairs {
+            if idx < idleCodex.count { merged.append(.codex(idleCodex[idx])) }
+            if idx < historyCompanions.count { merged.append(.companion(historyCompanions[idx])) }
+        }
+        for entry in merged.prefix(remaining) {
+            let row = ProcessCapsule(frame: .zero)
+            row.pillBackground = true
+            switch entry {
+            case .codex(let chat):
+                let status = chat.turn?.status
+                let phase = status?.label ?? "最近对话"
+                row.set(title: chat.title, phase: phase, symbol: status?.symbol ?? "bubble.left", extra: 0)
+                if hasMultipleSources {
+                    row.setProviderIcon(ProviderIcon.codex)
+                    row.setSourceAccent(.secondaryLabelColor)
+                }
+                row.onOpen = { [weak self] in self?.didChooseChat?(chat.id) }
+            case .companion(let task):
+                let timeText = task.completedAt.map { " · " + $0.formatted(date: .omitted, time: .shortened) } ?? ""
+                row.set(title: task.title, phase: task.agent.title + " · 最近记录" + timeText,
+                        symbol: task.agent.symbol, extra: 0)
+                row.setProviderIcon(task.agent.icon)
+                row.setSourceAccent(task.agent.accentColor)
+                row.onOpen = { [weak self] in self?.didChooseChat?(task.id) }
+            }
             row.heightAnchor.constraint(equalToConstant: 38).isActive = true
             add(row, to: body)
         }
@@ -287,10 +333,16 @@ final class ActivityPanel: NSViewController {
             row.pillBackground = true
             if pending {
                 let reminder = pendingReminders[index]
+                let agent = CompanionAgent.allCases.first { reminder.id.chatID.hasPrefix($0.rawValue + ":") }
+                let sourceTitle = agent?.title ?? "Codex"
                 let phase = reminder.remindAt.map { "稍后提醒 · " + $0.formatted(date: .omitted, time: .shortened) }
-                    ?? (reminder.unconfirmed ? "待确认 · 打开 Codex" : reminder.reason)
+                    ?? (reminder.unconfirmed ? "待确认 · 打开 \(sourceTitle)" : reminder.reason)
                 row.set(title: reminder.title, phase: phase,
                         symbol: reminder.id.question ? "questionmark.circle" : "checkmark.shield", extra: 0)
+                if let agent {
+                    row.setProviderIcon(agent.icon)
+                    row.setSourceAccent(agent.accentColor)
+                }
                 row.onOpen = { [weak self] in self?.didChoosePending?(reminder.id) }
                 if !reminder.unconfirmed {
                     row.contextMenu = { [weak self] in
@@ -303,8 +355,14 @@ final class ActivityPanel: NSViewController {
                 }
             } else {
                 let reminder = finishedReminders[index]
-                row.set(title: reminder.title, phase: "已完成 · " + reminder.finishedAt.formatted(date: .omitted, time: .shortened),
+                let agent = reminder.agent.flatMap(CompanionAgent.init(rawValue:))
+                let prefix = agent.map { $0.title + " · 已完成 · " } ?? "已完成 · "
+                row.set(title: reminder.title, phase: prefix + reminder.finishedAt.formatted(date: .omitted, time: .shortened),
                         symbol: "checkmark.circle", extra: 0)
+                if let agent {
+                    row.setProviderIcon(agent.icon)
+                    row.setSourceAccent(agent.accentColor)
+                }
                 row.setResultFiles(reminder.files)
                 row.onOpen = { [weak self] in self?.didChooseChat?(reminder.chatID) }
             }
@@ -434,15 +492,28 @@ final class ActivityPanel: NSViewController {
             button.tag = groupIndex
             button.lineBreakMode = .byTruncatingTail
             button.font = .systemFont(ofSize: 12, weight: .semibold)
-            button.setAccessibilityLabel((isOpen ? "收起 " : "展开 ") + group.title + "，Codex")
+            let companionAgent = group.agent.flatMap(CompanionAgent.init(rawValue:))
+            let sourceName = companionAgent?.title ?? "Codex"
+            button.setAccessibilityLabel((isOpen ? "收起 " : "展开 ") + group.title + "，" + sourceName)
             let disclosure = NSImageView(image: NSImage(systemSymbolName: isOpen ? "chevron.down" : "chevron.right", accessibilityDescription: nil) ?? NSImage())
-            let appIcon = NSImageView(image: ProviderIcon.codex ?? NSImage())
-            appIcon.contentTintColor = .labelColor
+            let appIcon = NSImageView(image: companionAgent?.icon ?? ProviderIcon.codex ?? NSImage())
+            appIcon.imageScaling = .scaleProportionallyUpOrDown
+            if companionAgent == nil { appIcon.contentTintColor = .labelColor }
             appIcon.widthAnchor.constraint(equalToConstant: 15).isActive = true
             appIcon.heightAnchor.constraint(equalToConstant: 15).isActive = true
             button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             let groupRow = NSStackView(views: [disclosure, appIcon, button])
             if isOpen {
+                let openLabel = "打开 " + group.title
+                let openChat = NSButton(image: NSImage(systemSymbolName: "arrow.up.forward.app", accessibilityDescription: openLabel) ?? NSImage(),
+                                        target: self, action: #selector(openFileGroupChat(_:)))
+                openChat.isBordered = false
+                openChat.toolTip = "打开对应对话"
+                openChat.setAccessibilityLabel(openLabel)
+                openChat.tag = groupIndex
+                groupRow.addArrangedSubview(openChat)
+            }
+            if isOpen && companionAgent == nil {
                 let label = "打包 " + group.title
                 let pack = NSButton(image: NSImage(systemSymbolName: "archivebox", accessibilityDescription: label) ?? NSImage(),
                                     target: self, action: #selector(startGroupHandoff(_:)))
@@ -467,6 +538,14 @@ final class ActivityPanel: NSViewController {
                 file.tag = index
                 file.toolTip = (canOpen ? "打开 " : "在访达中显示 ") + url.lastPathComponent
                 let row = NSStackView(views: [file, NSView()])
+                let shelfLabel = "收入文件中转站 " + url.lastPathComponent
+                let shelf = NSButton(image: NSImage(systemSymbolName: "tray.and.arrow.down", accessibilityDescription: shelfLabel) ?? NSImage(),
+                                     target: self, action: #selector(saveFileToShelf(_:)))
+                shelf.isBordered = false
+                shelf.toolTip = "收入文件中转站"
+                shelf.setAccessibilityLabel(shelfLabel)
+                shelf.tag = index
+                row.addArrangedSubview(shelf)
                 if canOpen {
                     let label = "在访达中显示 " + url.lastPathComponent
                     let reveal = NSButton(image: NSImage(systemSymbolName: "folder", accessibilityDescription: label) ?? NSImage(),
@@ -497,10 +576,20 @@ final class ActivityPanel: NSViewController {
         guard files.indices.contains(sender.tag) else { return }
         NSWorkspace.shared.activateFileViewerSelecting([files[sender.tag]])
     }
+
+    @objc private func saveFileToShelf(_ sender: NSButton) {
+        guard files.indices.contains(sender.tag) else { return }
+        didSaveFileToShelf?(files[sender.tag])
+    }
+
+    @objc private func openFileGroupChat(_ sender: NSButton) {
+        guard fileGroups.indices.contains(sender.tag) else { return }
+        didChooseChat?(fileGroups[sender.tag].id)
+    }
 }
 
 private final class PlaceholderEditor: NSTextView {
-    var placeholder = "开始新任务…" { didSet { needsDisplay = true } }
+    var placeholder = "说点什么…" { didSet { needsDisplay = true } }
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         if string.isEmpty {
@@ -523,8 +612,9 @@ final class RailButtons: NSView {
 }
 
 final class InlineComposer: NSView, NSTextViewDelegate {
-    enum Mode { case task, chat }
-    private(set) var mode: Mode = .task
+    enum Mode { case chat }
+    private(set) var mode: Mode = .chat
+    private var characterName = "桌宠"
     private var chatBusy = false
     var acceptsClicks = false
     override func hitTest(_ point: NSPoint) -> NSView? { acceptsClicks ? super.hitTest(point) : nil }
@@ -547,19 +637,21 @@ final class InlineComposer: NSView, NSTextViewDelegate {
     let editor: NSTextView = PlaceholderEditor()
     private let scroll = NSScrollView()
     private let back = NSButton()
-    private let modeButton = NSButton()
+    private let history = NSButton()
     private let send = NSButton()
     var didChange: ((String) -> Void)?
     var didSubmit: ((String) -> Void)?
     var didCancel: (() -> Void)?
-    var didSwitchMode: ((Mode) -> Void)?
+    var didToggleHistory: (() -> Void)?
     var didStopChat: (() -> Void)?
 
-    init(draft: String) {
+    init(draft: String, characterName: String = "桌宠") {
+        self.characterName = characterName
         super.init(frame: .zero)
         for (button, icon, name, action) in [
-            (back, "chevron.left", "收起输入框", #selector(cancel)),
-            (send, "arrow.up.circle.fill", "在 Codex 打开草稿", #selector(submit))
+            (back, "chevron.left", "收起闲聊输入", #selector(cancel)),
+            (history, "clock.arrow.circlepath", "查看闲聊记录", #selector(toggleHistory)),
+            (send, "arrow.up.circle.fill", "发送闲聊（回车）", #selector(submit))
         ] {
             button.image = NSImage(systemSymbolName: icon, accessibilityDescription: name)
             button.imagePosition = .imageOnly
@@ -570,12 +662,8 @@ final class InlineComposer: NSView, NSTextViewDelegate {
             button.setAccessibilityLabel(name)
             addSubview(button)
         }
+        history.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
         send.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 23, weight: .medium)
-        modeButton.bezelStyle = .inline
-        modeButton.target = self
-        modeButton.action = #selector(toggleMode)
-        modeButton.font = .systemFont(ofSize: 10, weight: .medium)
-        addSubview(modeButton)
         scroll.borderType = .noBorder
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = false
@@ -589,26 +677,27 @@ final class InlineComposer: NSView, NSTextViewDelegate {
         editor.allowsUndo = true
         editor.string = draft
         editor.delegate = self
-        editor.setAccessibilityLabel("Codex 草稿")
+        editor.setAccessibilityLabel("闲聊输入")
         scroll.documentView = editor
         addSubview(scroll)
-        setMode(.task)
+        setCharacterName(characterName)
+        sync()
     }
 
     required init?(coder: NSCoder) { nil }
 
     override func layout() {
         super.layout()
-        back.frame = NSRect(x: 5, y: 5, width: 25, height: 27)
+        back.frame = NSRect(x: 5, y: 5, width: 24, height: 27)
+        history.frame = NSRect(x: 29, y: 5, width: 24, height: 27)
         send.frame = NSRect(x: bounds.width - 35, y: 4, width: 30, height: 30)
-        modeButton.frame = NSRect(x: 31, y: 6, width: 42, height: 25)
-        scroll.frame = NSRect(x: 76, y: 3, width: max(40, bounds.width - 114), height: bounds.height - 6)
+        scroll.frame = NSRect(x: 56, y: 3, width: max(40, bounds.width - 94), height: bounds.height - 6)
         editor.setFrameSize(NSSize(width: scroll.contentSize.width, height: max(scroll.contentSize.height, editor.frame.height)))
     }
 
     var preferredHeight: CGFloat {
         let lines = editor.string.split(separator: "\n", omittingEmptySubsequences: false)
-        let estimate = lines.reduce(0) { $0 + max(1, ($1.count + 30) / 31) }
+        let estimate = lines.reduce(0) { $0 + max(1, ($1.count + 34) / 35) }
         return CGFloat(max(38, min(86, 38 + (estimate - 1) * 16)))
     }
 
@@ -621,29 +710,25 @@ final class InlineComposer: NSView, NSTextViewDelegate {
         !editor.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && editor.string.utf8.count <= 4000
     }
     private func sync() {
-        let busy = mode == .chat && chatBusy
-        send.isEnabled = canSubmit || busy
-        send.image = NSImage(systemSymbolName: busy ? "stop.circle.fill" : "arrow.up.circle.fill", accessibilityDescription: nil)
+        send.isEnabled = canSubmit || chatBusy
+        send.image = NSImage(systemSymbolName: chatBusy ? "stop.circle.fill" : "arrow.up.circle.fill", accessibilityDescription: nil)
         send.contentTintColor = send.isEnabled ? .controlAccentColor : .tertiaryLabelColor
-        send.toolTip = busy ? "停止闲聊" : (mode == .chat ? "发送闲聊" : "在 Codex 打开草稿（回车）")
+        send.toolTip = chatBusy ? "停止闲聊" : "发送闲聊（回车）"
         send.setAccessibilityLabel(send.toolTip)
     }
-    func setMode(_ value: Mode) {
-        mode = value
-        modeButton.title = value == .chat ? "闲聊" : "任务"
-        modeButton.toolTip = value == .chat ? "切换到任务输入" : "切换到闲聊"
-        modeButton.setAccessibilityLabel(modeButton.toolTip)
-        (editor as? PlaceholderEditor)?.placeholder = value == .chat ? "和龙娘说点什么…" : "开始新任务…"
-        editor.setAccessibilityLabel(value == .chat ? "闲聊输入" : "Codex 草稿")
-        sync()
+    func setCharacterName(_ name: String) {
+        characterName = name
+        let display = name.isEmpty ? "桌宠" : name
+        (editor as? PlaceholderEditor)?.placeholder = "和\(display)说点什么…"
+        editor.setAccessibilityLabel("和\(display)闲聊")
     }
     func setChatBusy(_ value: Bool) { chatBusy = value; sync() }
-    @objc private func toggleMode() { didSwitchMode?(mode == .task ? .chat : .task) }
     @objc func submit() {
-        if mode == .chat && chatBusy { didStopChat?(); return }
+        if chatBusy { didStopChat?(); return }
         if canSubmit { didSubmit?(editor.string) }
     }
     @objc private func cancel() { didCancel?() }
+    @objc private func toggleHistory() { didToggleHistory?() }
 }
 
 // The visible rim behind the main capsule remains clickable.
@@ -658,23 +743,90 @@ final class TaskStackBack: NSView {
 final class ProcessCapsule: NSView {
     private final class SurfaceButton: NSButton {
         var contextMenu: (() -> NSMenu?)?
+        var allowsReordering = false {
+            didSet { if oldValue != allowsReordering { window?.invalidateCursorRects(for: self) } }
+        }
+        var onDrag: ((NSPoint, NSPoint) -> Void)?
+        var onDrop: ((NSPoint) -> Void)?
+        private var dragOrigin: NSPoint?
+        private var didDrag = false
+
         override func menu(for event: NSEvent) -> NSMenu? { contextMenu?() ?? super.menu(for: event) }
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+            allowsReordering || super.acceptsFirstMouse(for: event)
+        }
+
+        override func resetCursorRects() {
+            super.resetCursorRects()
+            if allowsReordering { addCursorRect(bounds, cursor: .openHand) }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            guard allowsReordering, let window else { super.mouseDown(with: event); return }
+            dragOrigin = window.convertPoint(toScreen: event.locationInWindow)
+            didDrag = false
+            highlight(true)
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let dragOrigin, let window else { super.mouseDragged(with: event); return }
+            let point = window.convertPoint(toScreen: event.locationInWindow)
+            guard didDrag || hypot(point.x - dragOrigin.x, point.y - dragOrigin.y) >= 5 else { return }
+            didDrag = true
+            highlight(false)
+            onDrag?(dragOrigin, point)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard dragOrigin != nil else { super.mouseUp(with: event); return }
+            dragOrigin = nil
+            highlight(false)
+            if didDrag, let window {
+                onDrop?(window.convertPoint(toScreen: event.locationInWindow))
+            } else if bounds.contains(convert(event.locationInWindow, from: nil)) {
+                sendAction(action, to: target)
+            }
+            didDrag = false
+        }
     }
     private let completionLight = NSView()
+    private let sourceAccent = NSView()
     private let icon = NSImageView()
     private let name = NSTextField(labelWithString: "")
     private let detail = NSTextField(labelWithString: "")
     private let completionQuota = NSTextField(labelWithString: "")
+    let checklist: TaskChecklistButton = {
+        let btn = TaskChecklistButton("展开任务进度", symbol: "chevron.up", pointSize: 10, weight: .semibold)
+        btn.rotatesWhenExpanded = true
+        return btn
+    }()
+    func showChecklist(_ visible: Bool) {
+        guard checklist.isHidden == visible else { return }
+        checklist.isHidden = !visible
+        needsLayout = true
+    }
     private let fileButton = NSButton()
     private let count = NSButton()
     private let button = SurfaceButton()
     var onOpen: (() -> Void)?
     var onShowTasks: (() -> Void)?
     var contextMenu: (() -> NSMenu?)?
+    var allowsTaskReordering: Bool {
+        get { button.allowsReordering }
+        set { button.allowsReordering = newValue }
+    }
+    func configureTaskReordering(drag: @escaping (NSPoint, NSPoint) -> Void, drop: @escaping (NSPoint) -> Void) {
+        button.onDrag = drag
+        button.onDrop = drop
+    }
     var pillBackground = false
     private var current: [String] = []
     private var completed = false
     private var completionFiles: [URL] = []
+    var onResultFiles: ((NSRect, [URL]) -> Void)?
+    var hasResultFiles: Bool { !fileButton.isHidden }
+    var resultAnchor: NSRect { window?.convertToScreen(fileButton.convert(fileButton.bounds, to: nil)) ?? .zero }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -684,6 +836,12 @@ final class ProcessCapsule: NSView {
         completionLight.layer?.backgroundColor = NSColor.systemGreen.withAlphaComponent(0.18).cgColor
         completionLight.layer?.opacity = 0
         addSubview(completionLight)
+        sourceAccent.wantsLayer = true
+        sourceAccent.layer?.cornerRadius = 1.25
+        sourceAccent.layer?.cornerCurve = .continuous
+        sourceAccent.isHidden = true
+        sourceAccent.setAccessibilityElement(false)
+        addSubview(sourceAccent)
         button.isBordered = false
         button.title = ""
         button.target = self
@@ -691,6 +849,8 @@ final class ProcessCapsule: NSView {
         button.contextMenu = { [weak self] in self?.contextMenu?() }
         addSubview(button)
         for item in [icon, name, detail, completionQuota, count, fileButton] { addSubview(item) }
+        checklist.isHidden = true
+        addSubview(checklist)
         fileButton.isBordered = false
         fileButton.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
@@ -740,6 +900,14 @@ final class ProcessCapsule: NSView {
         if icon.image !== image { icon.image = image }
         icon.contentTintColor = .labelColor
     }
+    func setSourceAccent(_ color: NSColor?) {
+        if let color, !completed {
+            sourceAccent.layer?.backgroundColor = color.withAlphaComponent(0.78).cgColor
+            sourceAccent.isHidden = false
+        } else {
+            sourceAccent.isHidden = true
+        }
+    }
     func setCompletion(_ value: Bool, quota: String?, files: [URL] = []) {
         completed = value
         setResultFiles(value ? files : [])
@@ -749,6 +917,7 @@ final class ProcessCapsule: NSView {
         detail.font = .systemFont(ofSize: value ? 11 : 10, weight: value ? .semibold : .medium)
         detail.textColor = value ? .systemGreen : .secondaryLabelColor
         if value {
+            sourceAccent.isHidden = true
             icon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "任务完成")
             icon.contentTintColor = .systemGreen
         }
@@ -756,8 +925,18 @@ final class ProcessCapsule: NSView {
         needsLayout = true
     }
     func setResultFiles(_ files: [URL]) {
+        guard files != completionFiles else { return }
         completionFiles = files
         fileButton.isHidden = files.isEmpty
+        fileButton.toolTip = "本次任务文件（" + String(files.count) + "）"
+        if !files.isEmpty && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            fileButton.wantsLayer = true
+            let fade = CABasicAnimation(keyPath: "opacity")
+            fade.fromValue = 0
+            fade.toValue = 1
+            fade.duration = 0.18
+            fileButton.layer?.add(fade, forKey: "appear")
+        }
         needsLayout = true
     }
     func flashCompletion() {
@@ -771,6 +950,7 @@ final class ProcessCapsule: NSView {
     override func menu(for event: NSEvent) -> NSMenu? { contextMenu?() ?? super.menu(for: event) }
     override func hitTest(_ point: NSPoint) -> NSView? {
         guard let hit = super.hitTest(point) else { return nil }
+        if hit === checklist { return checklist }
         if hit === fileButton { return fileButton }
         if hit === count, onShowTasks != nil { return count }
         return button
@@ -787,13 +967,16 @@ final class ProcessCapsule: NSView {
     override func layout() {
         super.layout()
         completionLight.frame = bounds.insetBy(dx: 0.5, dy: 0.5)
+        sourceAccent.frame = NSRect(x: 3.5, y: (bounds.height - 16) / 2, width: 2.5, height: 16)
         button.frame = bounds
         icon.frame = NSRect(x: 10, y: (bounds.height - 16) / 2, width: 16, height: 16)
         let hasFiles = !fileButton.isHidden
+        let showsQuota = completed && !completionQuota.isHidden
         let trailing: CGFloat = hasFiles ? 32 : (count.isHidden ? 10 : 30)
-        let textWidth = bounds.width - 34 - trailing
-        name.frame = NSRect(x: 34, y: bounds.height - 18, width: textWidth, height: 15)
-        detail.frame = NSRect(x: 34, y: completed ? 21 : 6, width: textWidth, height: 14)
+        let textWidth = max(0, bounds.width - 34 - trailing - (checklist.isHidden ? 0 : 28))
+        checklist.frame = NSRect(x: bounds.width - trailing - 25, y: (bounds.height - 28) / 2, width: 28, height: 28)
+        name.frame = NSRect(x: 34, y: bounds.height - (showsQuota ? 18 : 20), width: textWidth, height: 15)
+        detail.frame = NSRect(x: 34, y: showsQuota ? 21 : 6, width: textWidth, height: 14)
         completionQuota.frame = NSRect(x: 34, y: 5, width: hasFiles ? textWidth : bounds.width - 44, height: 13)
         count.frame = NSRect(x: bounds.width - 31, y: hasFiles ? bounds.height - 25 : 5, width: 27, height: hasFiles ? 21 : 28)
         fileButton.frame = NSRect(x: bounds.width - 32, y: count.isHidden ? (bounds.height - 24) / 2 : 4, width: 28, height: 24)
@@ -802,6 +985,12 @@ final class ProcessCapsule: NSView {
     @objc private func showTasks() { onShowTasks?() }
 
     @objc private func showCompletionFiles() {
+        if let onResultFiles {
+            let valid = completionFiles.filter { FileManager.default.fileExists(atPath: $0.path) }
+            setResultFiles(valid)
+            if !valid.isEmpty { onResultFiles(resultAnchor, valid) }
+            return
+        }
         let menu = NSMenu()
         for url in completionFiles where FileManager.default.fileExists(atPath: url.path) {
             let item = NSMenuItem(title: url.lastPathComponent, action: #selector(openCompletionFile(_:)), keyEquivalent: "")
@@ -896,6 +1085,112 @@ private final class ReviewChoiceButton: ReviewButton {
     }
 }
 
+private enum ReviewTextCondenser {
+    static func condense(_ raw: String, maxChars: Int = 112) -> (text: String, trimmed: Bool) {
+        let original = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !original.isEmpty else { return ("", false) }
+        var text = original
+
+        // Strip common verbose English approval boilerplate when card title already states the type.
+        let boilerplate = [
+            #"^(?i)(do you want to (run|execute|allow) (this )?(command|tool|action)\??\s*)"#,
+            #"^(?i)(allow (antigravity|codex) to (run|execute|access)\s*)"#,
+            #"^(?i)(command requires approval:?\s*)"#,
+            #"^(?i)(run command:?\s*)"#
+        ]
+        for pattern in boilerplate {
+            if let range = text.range(of: pattern, options: .regularExpression) {
+                text.removeSubrange(range)
+            }
+        }
+        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Collapse multi-line inline scripts (python3 -c '...', bash -lc '...', node -e '...', heredocs).
+        let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        if lines.count >= 3 {
+            let first = shortenPaths(lines[0])
+            let scriptHint: String?
+            let lower = first.lowercased()
+            if lower.contains("python") && (lower.contains("-c") || lower.contains("<<")) {
+                scriptHint = "python3 内联脚本（共 \(lines.count) 行）"
+            } else if (lower.contains("bash") || lower.contains("zsh") || lower.contains("sh ")) && (lower.contains("-c") || lower.contains("-lc") || lower.contains("<<")) {
+                scriptHint = "Shell 脚本（共 \(lines.count) 行）"
+            } else if lower.contains("node ") && lower.contains("-e") {
+                scriptHint = "Node 内联脚本（共 \(lines.count) 行）"
+            } else if lower.contains("osascript") {
+                scriptHint = "AppleScript 脚本（共 \(lines.count) 行）"
+            } else if first.contains("<<") {
+                scriptHint = "\(clip(first, limit: 48))（含 \(lines.count - 1) 行内容）"
+            } else {
+                scriptHint = nil
+            }
+            if let scriptHint {
+                return (scriptHint, true)
+            }
+            let preview = lines.prefix(2).map { shortenPaths($0) }.joined(separator: "\n")
+            let capped = clip(preview, limit: maxChars)
+            return (capped + (lines.count > 2 ? " …（共 \(lines.count) 行）" : ""), true)
+        }
+
+        // Single or two-line text: shorten verbose paths & binary prefixes.
+        text = shortenPaths(lines.joined(separator: " "))
+
+        // Condense long chained shell commands (&& / ;).
+        if text.count > maxChars {
+            let parts = text.components(separatedBy: " && ").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            if parts.count >= 3 {
+                let head = parts.prefix(2).map { clip($0, limit: 46) }.joined(separator: " && ")
+                return ("\(head) 等 \(parts.count) 步", true)
+            }
+            return (clip(text, limit: maxChars), true)
+        }
+        return (text, text != original)
+    }
+
+    static func condenseLines(_ items: [String], maxLines: Int = 3, maxCharsPerLine: Int = 104) -> (lines: [String], trimmed: Bool) {
+        var result: [String] = []
+        var trimmed = items.count > maxLines
+        for item in items.prefix(maxLines) {
+            let c = condense(item, maxChars: maxCharsPerLine)
+            if !c.text.isEmpty { result.append(c.text) }
+            if c.trimmed { trimmed = true }
+        }
+        return (result, trimmed)
+    }
+
+    private static func shortenPaths(_ input: String) -> String {
+        var s = input
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        if !home.isEmpty {
+            s = s.replacingOccurrences(of: home + "/bin/", with: "")
+            s = s.replacingOccurrences(of: home, with: "~")
+        }
+        for prefix in ["/usr/libexec/", "/usr/local/bin/", "/opt/homebrew/bin/", "/usr/bin/", "/bin/"] {
+            s = s.replacingOccurrences(of: prefix, with: "")
+        }
+        // Collapse deep filesystem paths (4+ components) into ~/…/parent/leaf or /…/parent/leaf.
+        if let regex = try? NSRegularExpression(pattern: #"(~|/)[A-Za-z0-9._\-\u4e00-\u9fff]+(?:/[A-Za-z0-9._\-\u4e00-\u9fff]+){3,}"#) {
+            let ns = s as NSString
+            let matches = regex.matches(in: s, range: NSRange(location: 0, length: ns.length))
+            for m in matches.reversed() {
+                let full = ns.substring(with: m.range)
+                let root = full.hasPrefix("~") ? "~" : ""
+                let comps = full.split(separator: "/").filter { $0 != "~" }
+                if comps.count >= 3 {
+                    let short = "\(root)/…/\(comps[comps.count - 2])/\(comps[comps.count - 1])"
+                    s = (s as NSString).replacingCharacters(in: m.range, with: short)
+                }
+            }
+        }
+        return s.replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
+    }
+
+    private static func clip(_ s: String, limit: Int) -> String {
+        guard s.count > limit else { return s }
+        return String(s.prefix(max(12, limit - 1))).trimmingCharacters(in: .whitespacesAndNewlines) + "…"
+    }
+}
+
 final class ReviewPanel: NSViewController, NSTextFieldDelegate {
     private let card = ReviewCardSurface()
     private let scroll = NSScrollView()
@@ -910,6 +1205,7 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
     private var radios: [String: [NSButton]] = [:]
     private var submitButton: NSButton?
     private var activeReview: LiveReview?
+    private var expandedDetails: Set<String> = []
     var showingReadOnlyNotice: Bool { activeReview?.method == LiveReview.noticeMethod }
     private var selectedKey: String?
     private let cardWidth: CGFloat = 256
@@ -923,6 +1219,7 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
     var canSubmitDecision: ((LiveReview) -> Bool)?
     var onAnswers: ((LiveReview, [String: String]) -> Void)?
     var threadTitle: ((String) -> String)?
+    var requiresHandoff: ((LiveReview) -> Bool)?
 
     func focusReview(_ review: LiveReview) {
         selectedKey = review.key
@@ -972,16 +1269,21 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
     func update(_ reviews: [LiveReview], enabled: Bool, status: String) {
         _ = view
         let selected = reviews.first { $0.key == selectedKey } ?? reviews.first
+        let submissionFailed = selected.map { requiresHandoff?($0) == true } ?? false
         let keys = reviews.map(\.key).joined(separator: "|")
-        let next = "\(enabled):\(status):\(keys):\(selected?.key ?? "")"
+        let isExpanded = selected.map { expandedDetails.contains($0.key) } ?? false
+        let next = "\(enabled):\(status):\(keys):\(selected?.key ?? ""):\(submissionFailed):\(isExpanded)"
         if signature == next,
            NSDictionary(dictionary: activeReview?.payload ?? [:]).isEqual(to: selected?.payload ?? [:]) { return }
         let same = selected?.key == activeReview?.key && NSDictionary(dictionary: activeReview?.payload ?? [:]).isEqual(to: selected?.payload ?? [:])
         signature = next
         activeReview = selected
         selectedKey = selected?.key
-        if let selected, case .native = selected.kind {
+        let originApp = selected?.payload["applicationTitle"] as? String
+        let appName = originApp ?? "Codex"
+        if let selected, submissionFailed || !selected.canRespondInPet {
             card.openBody.isHidden = false
+            card.openBody.setAccessibilityLabel("在 \(appName) 打开对应请求")
         } else {
             card.openBody.isHidden = true
         }
@@ -1022,12 +1324,61 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
             add(label, to: body)
         }
 
+        func addCondensed(_ raw: String, heading: Bool = false) {
+            guard !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            if isExpanded {
+                line(String(raw.prefix(1600)), heading: heading)
+                addToggleDetailButton(expanded: true)
+            } else {
+                let c = ReviewTextCondenser.condense(raw)
+                line(c.text, heading: heading)
+                if c.trimmed { addToggleDetailButton(expanded: false) }
+            }
+        }
+
+        func addCondensedList(_ items: [String], firstHeading: Bool = false) {
+            guard !items.isEmpty else { return }
+            if isExpanded {
+                for item in items.prefix(6) {
+                    line(String(item.prefix(800)), heading: firstHeading && item == items.first)
+                }
+                addToggleDetailButton(expanded: true)
+            } else {
+                let c = ReviewTextCondenser.condenseLines(items)
+                for (i, item) in c.lines.enumerated() {
+                    line(item, heading: firstHeading && i == 0)
+                }
+                if c.trimmed { addToggleDetailButton(expanded: false) }
+            }
+        }
+
+        func addToggleDetailButton(expanded: Bool) {
+            let btn = ReviewButton(title: expanded ? "收起原文" : "查看原文", target: self, action: #selector(toggleExpandedDetail))
+            btn.isBordered = false
+            btn.font = .systemFont(ofSize: 10.5, weight: .medium)
+            btn.contentTintColor = .controlAccentColor
+            btn.alignment = .left
+            add(btn, to: body)
+        }
+
+        func explain(_ detail:String) {
+            guard LocalNotes.enabled("review"), !detail.isEmpty, selected?.isQuestion == false else {return}
+            let hint=NSTextField(wrappingLabelWithString:"")
+            hint.font = .systemFont(ofSize:11,weight:.medium)
+            hint.textColor = .secondaryLabelColor
+            hint.maximumNumberOfLines=2;hint.lineBreakMode = .byTruncatingTail
+            hint.preferredMaxLayoutWidth=width
+            hint.heightAnchor.constraint(equalToConstant:30).isActive=true
+            add(hint,to:body)
+            ReviewSummary.attach(detail,to:hint)
+        }
+
         let projectTitle = selected.flatMap { threadTitle?($0.thread) } ?? ""
         let heading = NSTextField(labelWithString: selected?.presentationTitle ?? "审批与提问")
         heading.font = .systemFont(ofSize: 13, weight: .semibold)
         heading.lineBreakMode = .byTruncatingTail
         heading.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let native = iconButton("arrow.up.right.square", label: "在 Codex 查看", action: #selector(openNative))
+        let native = iconButton("arrow.up.right.square", label: "在 \(appName) 查看", action: #selector(openNative))
         let collapse = iconButton("chevron.down", label: "收起审批卡片", action: #selector(closeCard))
         var headerViews: [NSView] = [heading, NSView()]
         if selected != nil {
@@ -1052,18 +1403,25 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
             picker.action = #selector(selectReview(_:))
             add(picker, to: body)
         }
-        if selected != nil && (status.contains("未确认") || status.contains("未获确认") || status.contains("已更新") ||
-                               ([LiveReview.nativeApprovalMethod, LiveReview.nativeQuestionMethod].contains(selected?.method ?? "") &&
-                                status == "正在提交到 Codex")) {
+        if selected != nil && !submissionFailed && (status.contains("未确认") || status.contains("未获确认") || status.contains("已更新") ||
+                               ([LiveReview.nativeApprovalMethod, LiveReview.nativeQuestionMethod,
+                                 LiveReview.antigravityApprovalMethod, LiveReview.antigravityQuestionMethod].contains(selected?.method ?? "") &&
+                                status.hasPrefix("正在提交到"))) {
             line(status)
         }
         if let selected {
             switch selected.kind {
+            case _ where submissionFailed:
+                line("提交未获确认", heading: true)
+                line("请在 \(appName) 的对应对话查看请求状态。")
+                addActionRow([smallButton("前往 \(appName) 处理", action: #selector(openNative))], to: body)
             case let .decision(_, detail, allowed, _):
-                if !detail.isEmpty { line(detail) }
+                if !detail.isEmpty { addCondensed(detail) }
+                explain(detail)
                 addDecisions(allowed, to: body)
             case let .permissions(detail, _):
-                line(detail)
+                addCondensed(detail)
+                explain(detail)
                 addDecisions(["accept", "decline"], to: body)
             case let .questions(questions):
                 if questions.count > 1 { line("选完即提交；填写其他答案后请点提交。") }
@@ -1079,7 +1437,7 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
                 addActionRow([button], to: body)
             case let .computerUse(message, detail):
                 line(message, heading: true)
-                line(detail)
+                addCondensed(detail)
                 addDecisions(["acceptForSession", "decline"], to: body)
             case let .form(message, fields):
                 line(message)
@@ -1094,21 +1452,36 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
                 }
             case .native:
                 if selected.method == LiveReview.noticeMethod {
+                    let detailLines = (selected.payload["details"] as? [String] ?? []).filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                    let optionLines = (selected.payload["options"] as? [String] ?? []).filter { !$0.isEmpty }
+                    if let originApp {
+                        addCondensedList(detailLines, firstHeading: selected.isQuestion)
+                        explain(detailLines.joined(separator:" "))
+                        for opt in optionLines.prefix(6) { line("· " + String(opt.prefix(160))) }
+                        line("点击下方按钮在 \(originApp) 打开对应对话处理。")
+                        addActionRow([smallButton("前往 \(originApp) 处理", action: #selector(openNative))], to: body)
+                        break
+                    }
                     if selected.isQuestion {
-                        let questions = selected.payload["details"] as? [String] ?? []
-                        for prompt in questions.prefix(10) { line(String(prompt.prefix(1000)), heading: true) }
+                        for prompt in detailLines.prefix(10) { line(String(prompt.prefix(1000)), heading: true) }
+                        for opt in optionLines.prefix(6) { line("· " + String(opt.prefix(160))) }
                         addActionRow([smallButton("在 Codex 回答", action: #selector(openNative))], to: body)
                         break
                     }
+                    addCondensedList(detailLines)
+                    explain(detailLines.joined(separator:" "))
                     if onAccessibilitySettings != nil {
-                        line("后台处理需要设备控制权限。")
+                        line("后台一键确认需要辅助功能权限。")
                     } else if status.hasPrefix("后台审批测试 · ") {
                         line(String(status.dropFirst("后台审批测试 · ".count)))
                     } else {
-                        line("在 Codex 打开对应对话处理。")
+                        line("点击卡片或下方按钮，在 Codex 打开对应对话处理。")
                     }
                     if onAccessibilitySettings != nil {
-                        addActionRow([smallButton("打开辅助功能设置", action: #selector(openAccessibilitySettings))], to: body)
+                        addActionRow([smallButton("打开辅助功能设置", action: #selector(openAccessibilitySettings)),
+                                      smallButton("前往 Codex", action: #selector(openNative))], to: body)
+                    } else {
+                        addActionRow([smallButton("前往 Codex 处理", action: #selector(openNative))], to: body)
                     }
                     break
                 }
@@ -1123,9 +1496,9 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
                 case "applyPatchApproval": kind = "旧版文件修改审批"
                 default: kind = "此类请求"
                 }
-                line(kind + "需要在 Codex 查看完整内容并处理。")
+                line("点击卡片，在 Codex 查看并处理" + kind + "。")
                 if let message = selected.payload["message"] as? String ?? selected.payload["reason"] as? String,
-                   !message.isEmpty, message.count <= 8000 { line(message) }
+                   !message.isEmpty, message.count <= 8000 { addCondensed(message) }
             }
             if !projectTitle.isEmpty { line(projectTitle) }
         } else {
@@ -1141,6 +1514,13 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
         preferredContentSize = NSSize(width: cardWidth, height: min(height, decisionFooter.isHidden ? 284 : 252)
                                        + 2 * inset + (decisionFooter.isHidden ? 0 : 31))
         scroll.documentView = document
+    }
+
+    @objc private func toggleExpandedDetail() {
+        guard let key = activeReview?.key else { return }
+        if expandedDetails.contains(key) { expandedDetails.remove(key) } else { expandedDetails.insert(key) }
+        signature = ""
+        onRefresh?()
     }
 
     @objc private func openAccessibilitySettings() { onAccessibilitySettings?() }
@@ -1211,9 +1591,7 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
     }
 
     @objc private func decideMenu(_ item: NSMenuItem) {
-        guard let activeReview, let decision = item.representedObject as? String,
-              canSubmitDecision?(activeReview) ?? true else { return }
-        onDecision?(activeReview, decision)
+        if let decision = item.representedObject as? String { submitDecision(decision) }
     }
 
     private func addQuestion(_ q: ReviewQuestion, to stack: NSStackView) {
@@ -1297,9 +1675,9 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
         fields[id]?.stringValue = ""
         refreshSubmit()
         if typedChoices.isEmpty, let review = activeReview, submittedKey != review.key,
-           review.acceptsAnswers(choices) {
+           review.acceptsAnswers(choices), canSubmitDecision?(review) ?? true {
             submittedKey = review.key
-            onAnswers?(review, choices)
+            submitAnswers(review)
         }
     }
 
@@ -1319,14 +1697,47 @@ final class ReviewPanel: NSViewController, NSTextFieldDelegate {
         onOpenNative?(selected?.thread)
     }
     @objc private func openReadOnlyApproval() {
-        guard !card.openBody.isHidden, let selected = activeReview else { return }
-        onOpenNative?(selected.thread)
+        guard !card.openBody.isHidden, activeReview != nil else { return }
+        openNative()
     }
     @objc private func decide(_ sender: NSButton) {
-        if let review = activeReview, let decision = sender.identifier?.rawValue { onDecision?(review, decision) }
+        if let decision = sender.identifier?.rawValue { submitDecision(decision) }
     }
-    @objc private func declineForm() {
-        if let review = activeReview { onDecision?(review, "decline") }
+
+    @objc private func declineForm() { submitDecision("decline") }
+
+    private func submitDecision(_ decision: String) {
+        guard let review = activeReview, canSubmitDecision?(review) ?? true, let onDecision else { return }
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        onDecision(review, decision)
     }
-    @objc private func submit() { if let review = activeReview { onAnswers?(review, choices) } }
+
+    @objc private func submit() {
+        if let review = activeReview { submitAnswers(review) }
+    }
+
+    func selectDemoOption(at index: Int, submitAfter delay: TimeInterval = 1.1) {
+        guard let review = activeReview, review.owner == "perch-demo",
+              case let .questions(questions) = review.kind,
+              let firstQ = questions.first,
+              let buttons = radios[firstQ.id],
+              buttons.indices.contains(index) else { return }
+        let target = buttons[index]
+        choices[firstQ.id] = target.title
+        typedChoices.remove(firstQ.id)
+        buttons.forEach { $0.state = $0 === target ? .on : .off }
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.activeReview?.key == review.key,
+                  self.submittedKey != review.key else { return }
+            self.submittedKey = review.key
+            self.submitAnswers(review)
+        }
+    }
+
+    private func submitAnswers(_ review: LiveReview) {
+        guard review.acceptsAnswers(choices), canSubmitDecision?(review) ?? true, let onAnswers else { return }
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        onAnswers(review, choices)
+    }
 }

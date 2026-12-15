@@ -2,12 +2,34 @@ import AppKit
 import PDFKit
 
 enum WordPDF {
+    static func supports(_ url: URL) -> Bool {
+        ["docx", "doc", "rtf", "html", "htm", "txt", "md"].contains(url.pathExtension.lowercased())
+    }
+
     /// The result is true when the exported PDF should be reviewed before saving.
     static func export(_ source: URL, to target: URL) throws -> Bool {
+        let ext = source.pathExtension.lowercased()
+        let docType: NSAttributedString.DocumentType
+        switch ext {
+        case "docx": docType = .officeOpenXML
+        case "doc": docType = .docFormat
+        case "rtf": docType = .rtf
+        case "html", "htm": docType = .html
+        default: docType = .plain
+        }
         var attributes: NSDictionary?
-        let document = try NSAttributedString(url: source,
-                                              options: [.documentType: NSAttributedString.DocumentType.officeOpenXML],
+        let document: NSAttributedString
+        if docType == .plain {
+            let text = try String(contentsOf: source, encoding: .utf8)
+            document = NSAttributedString(string: text, attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5),
+                .foregroundColor: NSColor.black
+            ])
+        } else {
+            document = try NSAttributedString(url: source,
+                                              options: [.documentType: docType],
                                               documentAttributes: &attributes)
+        }
         guard document.length > 0 else { throw ShelfConversionFailure.unreadable(source) }
 
         let paper = attributes?[NSAttributedString.DocumentAttributeKey.paperSize] as? NSSize
@@ -19,7 +41,7 @@ enum WordPDF {
         guard let context = rendered else { throw CocoaError(.fileWriteUnknown) }
         defer { context.closePDF() }
 
-        var needsReview = hasComplexLayout(in: source)
+        var needsReview = ext == "docx" ? hasComplexLayout(in: source) : false
         let string = document.string as NSString
         var offset = 0
         repeat {

@@ -45,6 +45,7 @@ struct WorkStage: Equatable {
     let kind: String
     let finishedAt: Int64
     var tool: String? = nil
+    var detail: String? = nil
 
     private var toolLabel: String? {
         guard let tool, !tool.isEmpty, tool.utf8.count <= 36,
@@ -58,7 +59,76 @@ struct WorkStage: Equatable {
         }
     }
 
+    static func cleanDetail(kind: String, raw: String?, fileCount: Int = 0) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        func cap(_ text: String, max len: Int) -> String {
+            let flat = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard flat.count > len else { return flat }
+            return String(flat.prefix(max(1, len - 1))) + "…"
+        }
+        switch kind {
+        case "commandExecution":
+            var cmd = String(trimmed.split(whereSeparator: \.isNewline).first ?? Substring(trimmed))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            for prefix in ["/bin/zsh -lc ", "/bin/bash -lc ", "zsh -lc ", "bash -lc ", "/bin/sh -c ", "sh -c "] {
+                if cmd.lowercased().hasPrefix(prefix) {
+                    cmd = String(cmd.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    break
+                }
+            }
+            if (cmd.hasPrefix("'") && cmd.hasSuffix("'")) || (cmd.hasPrefix("\"") && cmd.hasSuffix("\"")), cmd.count >= 2 {
+                cmd = String(cmd.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if cmd.hasPrefix("cd "), let range = cmd.range(of: " && ") {
+                let after = String(cmd[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !after.isEmpty { cmd = after }
+            }
+            return cmd.isEmpty ? nil : cap(cmd, max: 34)
+        case "fileChange":
+            let base = URL(fileURLWithPath: trimmed).lastPathComponent
+            guard !base.isEmpty, base != "/" else { return nil }
+            let suffix = fileCount > 1 ? " 等 \(fileCount) 个文件" : ""
+            return cap(base + suffix, max: 34)
+        case "webSearch":
+            return cap(trimmed, max: 32)
+        case "reasoning", "plan":
+            let firstLine = String(trimmed.split(whereSeparator: \.isNewline).first ?? Substring(trimmed))
+                .replacingOccurrences(of: "**", with: "")
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "#-* ")))
+            return firstLine.isEmpty ? nil : cap(firstLine, max: 34)
+        default:
+            return nil
+        }
+    }
+
     var label: String {
+        if let detail, !detail.isEmpty {
+            switch kind {
+            case "commandExecution":
+                let cmd = detail.lowercased()
+                let executable = cmd.split(separator:" ").first.map { URL(fileURLWithPath:String($0)).lastPathComponent } ?? ""
+                let action:String
+                switch executable {
+                case "rg","grep","find","fd":action="查找相关文件和内容"
+                case "cat","head","tail","sed","less","ls","wc":action="检查文件内容"
+                case "git":action=cmd.hasPrefix("git diff") ? "核对代码改动":"执行 Git 操作"
+                case "pytest","jest","vitest","xctest":action="运行测试"
+                case "swift","swiftc","xcodebuild","build.sh","npm","cargo","make","pnpm":
+                    if cmd.contains(" test") { action="运行测试" }
+                    else if cmd.contains("--check") || cmd.contains("-typecheck") { action="检查代码" }
+                    else if cmd.contains("build") || executable=="swiftc" {action="编译项目"}
+                    else {action="运行项目工具"}
+                default: action="执行终端命令"
+                }
+                return (finishedAt > 0 ? "刚刚 · ":"正在") + action
+            case "fileChange": return (finishedAt > 0 ? "刚修改 · " : "修改 · ") + detail
+            case "webSearch": return (finishedAt > 0 ? "刚搜索 · " : "搜索 · ") + detail
+            case "reasoning", "plan": return detail
+            default: break
+            }
+        }
         let verb: String
         switch kind {
         case "commandExecution": verb = "执行命令"
@@ -74,6 +144,28 @@ struct WorkStage: Equatable {
         default: return "思考中"
         }
         return finishedAt > 0 ? "刚完成 · " + verb : "正在" + verb
+    }
+}
+
+struct ActiveTaskOrder {
+    private(set) var ids: [String] = []
+
+    @discardableResult
+    mutating func sync(_ active: [String]) -> [String] {
+        let incoming = Set(active)
+        var known = Set(ids)
+        let added = active.filter { known.insert($0).inserted }
+        ids = added + ids.filter { incoming.contains($0) }
+        return added
+    }
+
+    @discardableResult
+    mutating func move(_ id: String, to target: String) -> Bool {
+        guard id != target, let sourceIndex = ids.firstIndex(of: id),
+              let destination = ids.firstIndex(of: target) else { return false }
+        ids.remove(at: sourceIndex)
+        ids.insert(id, at: destination)
+        return true
     }
 }
 
@@ -98,6 +190,7 @@ struct LiveReviewNotice: Equatable {
     var options: [String] = []
     var questionID: String?
     var permissionLabel: String? = nil
+    var details: [String] = []
 
     var review: LiveReview {
         let heading: String
@@ -106,10 +199,14 @@ struct LiveReviewNotice: Equatable {
         case .command: heading = "等待命令审批"
         case .question: heading = "等待回答"
         }
+        let body = kind == .question ? (questions.isEmpty ? details : questions) : details
+        var payload: [String: Any] = [
+            "title": heading, "requestKind": kind.rawValue, "turnId": turn,
+            "question": kind == .question, "details": body, "messageId": call
+        ]
+        if !options.isEmpty { payload["options"] = options }
         return LiveReview(thread: thread, owner: "Codex activity", request: call, requestKey: call,
-                          method: LiveReview.noticeMethod,
-                          payload: ["title": heading, "requestKind": kind.rawValue, "turnId": turn,
-                                    "question": kind == .question, "details": questions])
+                          method: LiveReview.noticeMethod, payload: payload)
     }
 
     // Ignore JavaScript strings and comments while locating actual tool-call tokens.
@@ -128,7 +225,16 @@ struct LiveReviewNotice: Equatable {
         return nil
     }
 
-    static func classify(_ p: [String: Any]) -> (kind: Kind, label: String?)? {
+    struct ClassifiedNotice {
+        let kind: Kind
+        let label: String?
+        var details: [String] = []
+        var questions: [String] = []
+        var options: [String] = []
+        var questionID: String? = nil
+    }
+
+    static func classify(_ p: [String: Any]) -> ClassifiedNotice? {
         let tool = p["name"] as? String
         let args: [String: Any]? = {
             if let object = p["arguments"] as? [String: Any] { return object }
@@ -139,12 +245,43 @@ struct LiveReviewNotice: Equatable {
             let permissions = args?["permissions"] as? [String: Any]
             let files = (permissions?["file_system"] ?? permissions?["fileSystem"]) as? [String: Any]
             let accesses = (files?["entries"] as? [[String: Any]] ?? []).compactMap { $0["access"] as? String }
-            let read = !(files?["read"] as? [String] ?? []).isEmpty || accesses.contains("read")
-            let write = !(files?["write"] as? [String] ?? []).isEmpty || accesses.contains("write")
-            return (.permissions, permissionLabel(read: read, write: write))
+            let readPaths = files?["read"] as? [String] ?? []
+            let writePaths = files?["write"] as? [String] ?? []
+            let read = !readPaths.isEmpty || accesses.contains("read")
+            let write = !writePaths.isEmpty || accesses.contains("write")
+            var details: [String] = []
+            if let reason = args?["reason"] as? String, !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                details.append(String(reason.prefix(400)))
+            }
+            for path in readPaths.prefix(4) { details.append("读取 " + String(path.prefix(240))) }
+            for path in writePaths.prefix(4) { details.append("写入 " + String(path.prefix(240))) }
+            return ClassifiedNotice(kind: .permissions, label: permissionLabel(read: read, write: write), details: details)
         }
-        if tool == "request_user_input" { return (.question, nil) }
-        if tool == "exec_command", args?["sandbox_permissions"] as? String == "require_escalated" { return (.command, nil) }
+        if tool == "request_user_input" {
+            var qTexts: [String] = []
+            var firstOptions: [String] = []
+            var firstID: String?
+            if let rows = args?["questions"] as? [[String: Any]] {
+                for row in rows.prefix(6) {
+                    if let q = row["question"] as? String, !q.isEmpty { qTexts.append(String(q.prefix(400))) }
+                }
+                if rows.count == 1, let only = rows.first {
+                    firstID = only["id"] as? String
+                    firstOptions = (only["options"] as? [[String: Any]] ?? []).compactMap { $0["label"] as? String }
+                }
+            }
+            return ClassifiedNotice(kind: .question, label: nil, questions: qTexts, options: firstOptions, questionID: firstID)
+        }
+        if tool == "exec_command", args?["sandbox_permissions"] as? String == "require_escalated" {
+            var details: [String] = []
+            if let cmd = args?["cmd"] as? String ?? args?["command"] as? String, !cmd.isEmpty {
+                details.append(String(cmd.prefix(600)))
+            }
+            if let justification = args?["justification"] as? String, !justification.isEmpty {
+                details.append(String(justification.prefix(320)))
+            }
+            return ClassifiedNotice(kind: .command, label: nil, details: details)
+        }
         guard p["type"] as? String == "custom_tool_call", tool == "exec",
               let code = p["input"] as? String, code.utf8.count <= 65_536,
               code.contains("tools"), code.contains("request_") || code.contains("exec_command") else { return nil }
@@ -155,7 +292,7 @@ struct LiveReviewNotice: Equatable {
         for i in 0..<(parts.count - 5) where parts[i] == "await" && parts[i + 1] == "tools" &&
                 parts[i + 2] == "." && parts[i + 4] == "(" && parts[i + 5] == "{" {
             let tool = parts[i + 3]
-            if tool == "request_user_input" { return (.question, nil) }
+            if tool == "request_user_input" { return ClassifiedNotice(kind: .question, label: nil) }
             guard tool == "request_permissions" || tool == "exec_command" else { continue }
             var depth = 0
             var read = false, write = false, escalated = false
@@ -173,8 +310,8 @@ struct LiveReviewNotice: Equatable {
                     if key == "write" { write = true }
                 }
             }
-            if tool == "request_permissions" { return (.permissions, permissionLabel(read: read, write: write)) }
-            if escalated { return (.command, nil) }
+            if tool == "request_permissions" { return ClassifiedNotice(kind: .permissions, label: permissionLabel(read: read, write: write)) }
+            if escalated { return ClassifiedNotice(kind: .command, label: nil) }
         }
         return nil
     }
@@ -209,7 +346,10 @@ struct LiveReviewNotice: Equatable {
                 pending.removeValue(forKey: call)
             } else if ["function_call", "custom_tool_call"].contains(type), let request = classify(p),
                       now.timeIntervalSince(sent) >= 2 {
-                pending[call] = Self(thread: thread, turn: turn.id, call: call, kind: request.kind, permissionLabel: request.label)
+                pending[call] = Self(thread: thread, turn: turn.id, call: call, kind: request.kind,
+                                     questions: request.questions, options: request.options,
+                                     questionID: request.questionID, permissionLabel: request.label,
+                                     details: request.details)
             }
         }
         return pending.values.sorted { $0.call < $1.call }
@@ -281,6 +421,7 @@ struct RecentChatFiles {
     let id: String
     let title: String
     var files: [URL]
+    var agent: String? = nil
 }
 
 enum DeliveryFiles {
@@ -340,7 +481,25 @@ enum DeliveryFiles {
         return attributes["purpose"] == "output" ? attributes["path"] : nil
     }
 
-    private static func localFile(_ destination: String) -> URL? {
+    private static let barePath = try! NSRegularExpression(
+        pattern: #"(?:file://)?(/(?:Users|Volumes|tmp|private/tmp)/[^\s"'`<>()\[\]{}，。；：！？、]+)"#
+    )
+
+    static func appendBarePaths(in reply: String, to files: inout [URL], limit: Int = 6,
+                                accepting: (URL) -> Bool = { _ in true }) {
+        for raw in reply.split(whereSeparator: \.isNewline) where files.count < limit {
+            let line = raw.trimmingCharacters(in: .whitespaces)
+            barePath.enumerateMatches(in: line, range: NSRange(line.startIndex..., in: line)) { match, _, stop in
+                guard let match, let range = Range(match.range(at: 1), in: line) else { return }
+                let candidate = String(line[range]).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?)]}"))
+                guard let url = localFile(candidate), accepting(url), !files.contains(url) else { return }
+                files.append(url)
+                if files.count == limit { stop.pointee = true }
+            }
+        }
+    }
+
+    static func localFile(_ destination: String) -> URL? {
         let target = destination.trimmingCharacters(in: .whitespaces)
         let path: String
         if target.hasPrefix("/") && !target.hasPrefix("//") { path = target }
@@ -655,6 +814,22 @@ struct ActivityReader {
                 CASE WHEN item_type IN ('mcpToolCall','dynamicToolCall') AND json_valid(item_json)
                 THEN json_extract(item_json,'$.tool') END
                 """ : "NULL"
+            let detailField = itemColumns.contains("item_json") ? """
+                CASE
+                  WHEN item_type='commandExecution' AND json_valid(item_json)
+                    THEN substr(coalesce(json_extract(item_json,'$.command'),''), 1, 240)
+                  WHEN item_type='fileChange' AND json_valid(item_json)
+                    THEN substr(coalesce(json_extract(item_json,'$.changes[0].path'),''), 1, 240)
+                  WHEN item_type='webSearch' AND json_valid(item_json)
+                    THEN substr(coalesce(json_extract(item_json,'$.query'), json_extract(item_json,'$.action.query'),''), 1, 180)
+                  WHEN item_type='reasoning' AND json_valid(item_json)
+                    THEN substr(coalesce(json_extract(item_json,'$.summary[0]'),''), 1, 180)
+                END
+                """ : "NULL"
+            let changeCountField = itemColumns.contains("item_json") ? """
+                CASE WHEN item_type='fileChange' AND json_valid(item_json)
+                     THEN coalesce(json_array_length(item_json,'$.changes'), 0) ELSE 0 END
+                """ : "0"
             let activeFirst = itemColumns.contains("started_at_ms")
                 ? "CASE WHEN completed_at_ms IS NULL AND started_at_ms IS NOT NULL THEN 0 ELSE 1 END," : ""
             let cutoff = Int64(Date().timeIntervalSince1970 * 1000) - 12_000
@@ -662,7 +837,7 @@ struct ActivityReader {
                 guard let turn = chats[index].turn else { continue }
                 let threadID = activeHistoryIDs[chats[index].id] ?? chats[index].id
                 try? history.rows("""
-                    SELECT item_type,coalesce(completed_at_ms,0),\(toolField) FROM thread_items
+                    SELECT item_type,coalesce(completed_at_ms,0),\(toolField),\(detailField),\(changeCountField) FROM thread_items
                     WHERE thread_id=? AND turn_id=? AND item_type NOT IN ('','userMessage')
                     ORDER BY \(activeFirst) updated_at_ordinal DESC LIMIT 1
                     """, bind: { row in
@@ -671,7 +846,10 @@ struct ActivityReader {
                 }) { row in
                     let ended = sqlite3_column_int64(row, 1)
                     if ended == 0 || ended >= cutoff {
-                        chats[index].stage = WorkStage(kind: string(row, 0), finishedAt: ended, tool: string(row, 2))
+                        let kind = string(row, 0)
+                        let detail = WorkStage.cleanDetail(kind: kind, raw: string(row, 3),
+                                                           fileCount: Int(sqlite3_column_int(row, 4)))
+                        chats[index].stage = WorkStage(kind: kind, finishedAt: ended, tool: string(row, 2), detail: detail)
                     }
                 }
             }
@@ -728,5 +906,46 @@ struct ActivityReader {
         return ActivitySnapshot(chats: chats, turnsAvailable: turnsAvailable, catalogAvailable: catalogAvailable,
                                 reviewThreadAliases: activeHistoryIDs, pendingNotices: pendingNotices,
                                 confirmedQuestionAnswers: confirmedQuestionAnswers, quotaRollouts: quotaRollouts)
+    }
+}
+
+// On demand only. Restrict tool history to the active turn and never select command arguments.
+extension ActivityReader {
+    func progressItems(thread: String, turn: String) -> [(String, Int64, Int64, String)] {
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for folder in [root, fallbackRoot].compactMap({ $0 }) {
+            guard let (db, _) = try? database(in: folder, prefix: "thread_history", knownVersion: 1,
+                table: "thread_items", requiring: ["thread_id","turn_id","item_type","rollout_ordinal"]) else { continue }
+            var items: [(String, Int64, Int64, String)] = []
+            do {
+                try db.rows("""
+                    SELECT item_type, coalesce(started_at_ms,created_at_ms,0), coalesce(completed_at_ms,0),
+                      CASE WHEN item_type='agentMessage' AND json_valid(item_json)
+                           THEN substr(json_extract(item_json,'$.text'),1,768)
+                           WHEN item_type='plan' AND json_valid(item_json)
+                           THEN substr(json_extract(item_json,'$.text'),1,16384)
+                           WHEN item_type='fileChange' AND json_valid(item_json)
+                           THEN substr(json_extract(item_json,'$.changes[0].path'),1,512)
+                           WHEN item_type IN ('mcpToolCall','dynamicToolCall') AND json_valid(item_json)
+                           THEN substr(json_extract(item_json,'$.tool'),1,72)
+                           WHEN item_type='commandExecution' AND json_valid(item_json)
+                           THEN substr(coalesce(json_extract(item_json,'$.commandActions[0].name'),
+                                     json_extract(item_json,'$.commandActions[0].type')),1,72)
+                           ELSE '' END
+                    FROM thread_items WHERE thread_id=? AND turn_id=?
+                      AND ((item_type='agentMessage' AND json_valid(item_json) AND
+                            (json_extract(item_json,'$.text') LIKE '任务阶段｜%' OR
+                             json_extract(item_json,'$.text') LIKE '已完成阶段｜%'))
+                         OR item_type IN ('commandExecution','fileChange','mcpToolCall','webSearch','imageView',
+                      'collabAgentToolCall','dynamicToolCall','imageGeneration','plan','computerUse','toolCall'))
+                    ORDER BY rollout_ordinal
+                    """, bind: { s in
+                        sqlite3_bind_text(s, 1, thread, -1, transient)
+                        sqlite3_bind_text(s, 2, turn, -1, transient)
+                    }) { s in items.append((string(s,0), sqlite3_column_int64(s,1), sqlite3_column_int64(s,2), string(s,3))) }
+                if !items.isEmpty { return items }
+            } catch { continue }
+        }
+        return []
     }
 }

@@ -78,7 +78,8 @@ enum PetPlacement {
         let bounds = visible.insetBy(dx: margin, dy: margin)
         let x = min(max(pet.midX - fitted.width / 2, bounds.minX), bounds.maxX - fitted.width)
         let y = min(max(pet.maxY + 1, bounds.minY), bounds.maxY - fitted.height)
-        return NSRect(x: x, y: y, width: fitted.width, height: fitted.height).integral
+        // Only snap the origin. Repeated .integral on a moving frame grows its size.
+        return NSRect(x: x.rounded(), y: y.rounded(), width: fitted.width, height: fitted.height)
     }
 
     static func frame(size: NSSize, pet: NSRect, visible: NSRect, above: Bool = false) -> NSRect {
@@ -121,5 +122,44 @@ struct PetWanderPlan {
         let length = hypot(target.x - origin.x, target.y - origin.y)
         guard length > 5 else { return nil }
         return PetWanderPlan(origin: origin, target: target, duration: max(2.2, Double(length / 15)))
+    }
+}
+
+enum DisplayLayoutMemory {
+    private static let key = "positionByDisplayLayout"
+    private static let limit = 12
+
+    static func signature(for frames: [NSRect]) -> String {
+        frames.map { frame in
+            "\(Int(frame.origin.x.rounded())),\(Int(frame.origin.y.rounded())),\(Int(frame.width.rounded()))x\(Int(frame.height.rounded()))"
+        }.sorted().joined(separator: "|")
+    }
+
+    static func currentSignature() -> String {
+        signature(for: NSScreen.screens.map(\.frame))
+    }
+
+    static func save(position: [Double], for signature: String, in defaults: UserDefaults = .standard) {
+        guard position.count == 2, !signature.isEmpty else { return }
+        var map = defaults.dictionary(forKey: key) as? [String: [Double]] ?? [:]
+        map[signature] = position
+        if map.count > limit {
+            for old in map.keys.sorted().prefix(map.count - limit) where old != signature {
+                map.removeValue(forKey: old)
+            }
+        }
+        defaults.set(map, forKey: key)
+    }
+
+    static func load(for signature: String, in defaults: UserDefaults = .standard) -> [Double]? {
+        if !signature.isEmpty,
+           let map = defaults.dictionary(forKey: key) as? [String: [Double]],
+           let saved = map[signature], saved.count == 2 {
+            return saved
+        }
+        if let legacy = defaults.array(forKey: "position") as? [Double], legacy.count == 2 {
+            return legacy
+        }
+        return nil
     }
 }

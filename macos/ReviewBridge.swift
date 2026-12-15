@@ -27,6 +27,8 @@ struct LiveReview {
     static let permissionHookMethod = "gptdragon/permissionHook"
     static let nativeApprovalMethod = "gptdragon/nativeApproval"
     static let nativeQuestionMethod = "gptdragon/nativeQuestion"
+    static let antigravityApprovalMethod = "perch/antigravityApproval"
+    static let antigravityQuestionMethod = "perch/antigravityQuestion"
     static let noticeMethod = "gptdragon/reviewNotice"
     let thread: String
     let owner: String
@@ -45,8 +47,12 @@ struct LiveReview {
     }
 
     var key: String { thread + ":" + method + ":" + requestKey }
+    func matchesRequest(_ other: LiveReview) -> Bool {
+        key == other.key && owner == other.owner && NSDictionary(dictionary: payload).isEqual(to: other.payload)
+    }
     var isQuestion: Bool {
-        ["item/tool/requestUserInput", "item/tool/requestOptionPicker", "gptdragon/asyncQuestions", Self.nativeQuestionMethod].contains(method) ||
+        ["item/tool/requestUserInput", "item/tool/requestOptionPicker", "gptdragon/asyncQuestions",
+         Self.nativeQuestionMethod, Self.antigravityQuestionMethod].contains(method) ||
             (method == Self.noticeMethod && payload["question"] as? Bool == true)
     }
     var canRespondInPet: Bool {
@@ -77,7 +83,7 @@ struct LiveReview {
             case "permissions": return payload["title"] as? String ?? "请求权限"
             default: return payload["title"] as? String ?? "需要处理的请求"
             }
-        case Self.nativeApprovalMethod:
+        case Self.nativeApprovalMethod, Self.antigravityApprovalMethod:
             let title = payload["title"] as? String ?? ""
             if title.contains("命令") || title.localizedCaseInsensitiveContains("command") { return "运行命令" }
             if title.contains("查看") || title.contains("读取") || title.localizedCaseInsensitiveContains("read") { return "读取文件" }
@@ -89,6 +95,7 @@ struct LiveReview {
     }
     var asyncQuestionMessageIDs: [String] {
         if method == Self.nativeQuestionMethod, let id = payload["messageId"] as? String { return [id] }
+        if method == Self.noticeMethod, isQuestion, let id = payload["messageId"] as? String { return [id] }
         guard method == "gptdragon/asyncQuestions", let questions = payload["questions"] as? [[String: Any]] else { return [] }
         return questions.compactMap { question in
             guard let id = question["id"] as? String,
@@ -113,7 +120,7 @@ struct LiveReview {
 
     var kind: Kind {
         switch method {
-        case Self.nativeApprovalMethod:
+        case Self.nativeApprovalMethod, Self.antigravityApprovalMethod:
             guard let title = payload["title"] as? String, let details = payload["details"] as? [String],
                   let allowed = payload["allowed"] as? [String] else { return .native }
             return .decision(title: title, detail: details.joined(separator: "\n"), allowed: allowed, route: "")
@@ -212,7 +219,7 @@ struct LiveReview {
             if let reason = payload["reason"] as? String, !reason.isEmpty { detail.append(reason) }
             guard !grants.isEmpty, detail.joined().count <= 65_536 else { return .native }
             return .permissions(detail: detail.joined(separator: "\n"), grants: grants)
-        case "item/tool/requestUserInput", "gptdragon/asyncQuestions", Self.nativeQuestionMethod:
+        case "item/tool/requestUserInput", "gptdragon/asyncQuestions", Self.nativeQuestionMethod, Self.antigravityQuestionMethod:
             guard let rows = payload["questions"] as? [[String: Any]], (1...20).contains(rows.count) else { return .native }
             let questions: [ReviewQuestion] = rows.compactMap { row in
                 guard let id = row["id"] as? String, !id.isEmpty,
@@ -623,7 +630,8 @@ final class ReviewBridge {
     private var byThread: [String: [LiveReview]] = [:]
     private var refreshing: Set<String> = []
     private var sent: Set<String> = []
-    private var awaiting: [String: (owner: String, key: String, thread: String)] = [:]
+    private var awaiting: [String: LiveReview] = [:]
+    private var failedSubmissions: [String: LiveReview] = [:]
     private var generation = UUID()
     private(set) var status = "本机连接未启用"
     private(set) var successRevision = 0
@@ -634,6 +642,10 @@ final class ReviewBridge {
     var isReady: Bool { client != nil }
     var reviews: [LiveReview] {
         byThread.keys.sorted().flatMap { byThread[$0] ?? [] }.filter { !sent.contains($0.key) }
+    }
+
+    func requiresHandoff(_ review: LiveReview) -> Bool {
+        failedSubmissions[review.key]?.matchesRequest(review) == true
     }
 
     func start(path: String) {
@@ -680,6 +692,7 @@ final class ReviewBridge {
         refreshing.removeAll()
         awaiting.removeAll()
         sent.removeAll()
+        failedSubmissions.removeAll()
         self.status = status
         didChange?()
     }
@@ -725,6 +738,7 @@ final class ReviewBridge {
         sync()
         for id in changed {
             byThread[id] = nil
+            failedSubmissions = failedSubmissions.filter { $0.value.thread != id }
             follow(id, true)
         }
     }
@@ -737,6 +751,7 @@ final class ReviewBridge {
             byThread[id] = nil
             streams[id] = nil
             refreshing.remove(id)
+            failedSubmissions = failedSubmissions.filter { $0.value.thread != id }
         }
         for id in wanted.subtracting(followed) { follow(id, true) }
         followed = wanted
@@ -771,6 +786,7 @@ final class ReviewBridge {
                     successRevision += 1
                 } else {
                     sent.remove(pending.key)
+                    failedSubmissions[pending.key] = pending
                     status = "Codex 未确认提交，请在原版核对"
                     follow(pending.thread, true)
                 }
@@ -818,6 +834,9 @@ final class ReviewBridge {
             let old = byThread[id] ?? []
             let decoded = requests.prefix(128).compactMap { LiveReview.decode($0, thread: id, owner: owner, requestThread: aliases[id]) }
             byThread[id] = decoded
+            failedSubmissions = failedSubmissions.filter { _, failed in
+                failed.thread != id || decoded.contains(where: failed.matchesRequest)
+            }
             let wasRefreshing = refreshing.remove(id) != nil
             let present = Set(decoded.map(\.key))
             for review in old where review.owner != owner || !present.contains(review.key) { sent.remove(review.key) }
@@ -849,17 +868,17 @@ final class ReviewBridge {
     }
 
     private func submit(_ review: LiveReview, response: (String, [String: Any])?) {
+        guard !requiresHandoff(review) else { return }
         guard let client, let response,
               let current = byThread[review.thread]?.first(where: { $0.key == review.key }),
-              current.owner == review.owner,
-              NSDictionary(dictionary: current.payload).isEqual(to: review.payload),
+              current.matchesRequest(review),
               sent.insert(review.key).inserted else {
             status = "请求已更新，请在 Codex 核对"
             didChange?()
             return
         }
         let id = UUID().uuidString
-        awaiting[id] = (review.owner, review.key, review.thread)
+        awaiting[id] = review
         status = "正在提交给 Codex…"
         socket?.send(["type": "request", "method": response.0, "requestId": id, "sourceClientId": client,
                       "targetClientId": review.owner, "version": 1, "timeoutMs": 5000, "params": response.1])
@@ -867,6 +886,7 @@ final class ReviewBridge {
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
             guard let self, let pending = self.awaiting.removeValue(forKey: id) else { return }
             self.sent.remove(pending.key)
+            self.failedSubmissions[pending.key] = pending
             self.follow(pending.thread, true)
             self.status = "提交未获确认，请在 Codex 核对"
             self.didChange?()

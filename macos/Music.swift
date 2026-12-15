@@ -11,6 +11,7 @@ struct MusicPlayback {
     let bpm: Int?
     let playing: Bool
     let sampledAt: TimeInterval
+    var performer: String = ""
 
     func elapsed(at time: TimeInterval) -> Double {
         min(duration, max(0, position + (playing ? max(0, time - sampledAt) : 0)))
@@ -27,7 +28,11 @@ struct MusicPlaylist {
 }
 
 // Keep Apple Events and image decoding off the UI thread. Never open Music.
-final class MusicMonitor {
+protocol LyricsMetadataSource: AnyObject {
+    func fetchLyrics(_ id: String, completion: @escaping (String,String) -> Void)
+}
+
+final class MusicMonitor: LyricsMetadataSource {
     enum State { case stopped, playingSong, unavailable }
     enum Sample { case playback(MusicPlayback), other, failure(Int?) }
     enum Command {
@@ -49,6 +54,7 @@ final class MusicMonitor {
     private var lifecycle = 0
     private var busy = false
     private var commandPending = false
+    private var interruptedAt: TimeInterval?
     private var denied = false
     var automationDenied: Bool { denied }
     private(set) var lastSuccessfulRead: Date?
@@ -93,6 +99,7 @@ final class MusicMonitor {
 
     func stop() {
         enabled = false
+        lastSuccessfulRead = nil
         timer?.invalidate()
         timer = nil
         if let musicObserver { DistributedNotificationCenter.default().removeObserver(musicObserver) }
@@ -158,6 +165,18 @@ final class MusicMonitor {
     }
 
     private func apply(_ sample: Sample) {
+        if case .playback = sample { interruptedAt = nil }
+        else if playback != nil {
+            let now = ProcessInfo.processInfo.systemUptime
+            if interruptedAt == nil { interruptedAt = now }
+            if now - (interruptedAt ?? now) < 1.4 {
+                let token = generation
+                DispatchQueue.main.asyncAfter(deadline:.now() + 0.38) { [weak self] in
+                    if self?.generation == token { self?.refresh() }
+                }
+                return
+            }
+        }
         switch sample {
         case .playback(let snapshot) where snapshot.playing:
             clearPause()
@@ -246,6 +265,36 @@ final class MusicMonitor {
         }
     }
 
+    func fetchLyrics(_ id: String, completion: @escaping (String,String) -> Void) {
+        guard enabled, !denied, isMusicRunning(), Self.validID(id) else { completion("",""); return }
+        let token = lifecycle
+        queue.async { [weak self] in
+            let (value, _) = Self.evaluate("""
+            tell application "/System/Applications/Music.app"
+                with timeout of 3 seconds
+                    set itemRef to current track
+                    if persistent ID of itemRef is not "\(id)" then return missing value
+                    set bodyText to ""
+                    try
+                        set bodyText to lyrics of itemRef
+                    end try
+                    if bodyText is missing value then set bodyText to ""
+                    set artistText to artist of itemRef
+                    if artistText is missing value then set artistText to ""
+                    if persistent ID of current track is not "\(id)" then return missing value
+                    return {artistText, bodyText}
+                end timeout
+            end tell
+            """)
+            let artist = value?.atIndex(1)?.stringValue ?? ""
+            let raw = value?.atIndex(2)?.stringValue ?? ""
+            DispatchQueue.main.async { [weak self] in
+                guard self?.lifecycle == token else {return}
+                completion(artist,raw)
+            }
+        }
+    }
+
     private static func validID(_ id: String) -> Bool {
         !id.isEmpty && id.utf8.count <= 32 &&
             id.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }
@@ -275,12 +324,16 @@ final class MusicMonitor {
             try
                 set tempoValue to bpm of activeTrack
             end try
-            return {persistent ID of activeTrack, sourceID, name of activeTrack, duration of activeTrack, player position, sound volume, tempoValue, playbackState is playing}
+            set performerText to ""
+            try
+                if artist of activeTrack is not missing value then set performerText to artist of activeTrack
+            end try
+            return {persistent ID of activeTrack, sourceID, name of activeTrack, duration of activeTrack, player position, sound volume, tempoValue, playbackState is playing, performerText}
         end tell
         """)
         guard let value else { return .failure(error) }
         if value.numberOfItems == 0 { return .other }
-        guard value.numberOfItems == 8, let trackID = value.atIndex(1)?.stringValue, validID(trackID),
+        guard value.numberOfItems >= 8, let trackID = value.atIndex(1)?.stringValue, validID(trackID),
               let duration = value.atIndex(4)?.doubleValue, duration.isFinite, duration > 0,
               let position = value.atIndex(5)?.doubleValue, position.isFinite else { return .other }
         let source = value.atIndex(2)?.stringValue
@@ -289,7 +342,7 @@ final class MusicMonitor {
             title: value.atIndex(3)?.stringValue ?? "Apple Music", duration: duration, position: position,
             volume: min(100, max(0, Int(value.atIndex(6)?.int32Value ?? 0))),
             bpm: (30...300).contains(bpm) ? bpm : nil, playing: value.atIndex(8)?.booleanValue ?? false,
-            sampledAt: ProcessInfo.processInfo.systemUptime))
+            sampledAt: ProcessInfo.processInfo.systemUptime, performer:value.atIndex(9)?.stringValue ?? ""))
     }
 
     private static func commandSource(_ command: Command) -> String? {

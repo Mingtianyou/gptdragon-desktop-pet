@@ -3,10 +3,12 @@ import Foundation
 enum AppEdition {
     #if PERCH_PUBLIC_BUILD
     static let isPublic = true
-    static let supportFolder = "Perch"
-    static let keychainService = "local.codex.perch.deepseek"
+    static let isCharacterPreview = Bundle.main.object(forInfoDictionaryKey: "PerchCharacterPreview") as? Bool == true
+    static let supportFolder = isCharacterPreview ? "Perch Character Preview" : "Perch"
+    static let keychainService = isCharacterPreview ? "local.codex.perch.preview.deepseek" : "local.codex.perch.deepseek"
     #else
     static let isPublic = false
+    static let isCharacterPreview = false
     static let supportFolder = "GPTDragon"
     static let keychainService = "local.codex.gptdragon.deepseek"
     #endif

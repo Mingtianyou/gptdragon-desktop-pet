@@ -137,7 +137,11 @@ struct FileShelfStorage {
     static func isFile(_ url: URL) -> Bool {
         guard url.isFileURL,
               let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
-        return values.isRegularFile == true && values.isSymbolicLink != true
+        guard values.isSymbolicLink != true else { return false }
+        if values.isRegularFile == true { return true }
+        guard ["pages","key"].contains(url.pathExtension.lowercased()),
+              (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return false }
+        return FileManager.default.fileExists(atPath: url.appendingPathComponent("Index/Document.iwa").path)
     }
 
     static func droppedURLs(_ pasteboard: NSPasteboard) -> [URL] {
@@ -256,6 +260,33 @@ final class FileShelfStore {
             }
         }
         return true
+    }
+
+    func renameCopies(_ changes:[(ShelfFile,String)], completion:@escaping(Int)->Void) {
+        let valid=changes.filter { file,name in
+            files.contains(file) && !files.contains(where:{$0.name.localizedCaseInsensitiveCompare(name) == .orderedSame})
+        }
+        queue.async { [weak self,storage] in
+            let moved=valid.compactMap { file,name -> ShelfFile? in
+                let dir=storage.directory.appendingPathComponent(file.id.uuidString,isDirectory:true)
+                guard file.url.deletingLastPathComponent().standardizedFileURL==dir.standardizedFileURL,
+                      FileShelfStorage.isFile(file.url), !name.isEmpty, !name.hasPrefix("."),
+                      !name.contains("/"), !name.contains(":"), (name as NSString).pathExtension==file.url.pathExtension else {return nil}
+                let target=dir.appendingPathComponent(name)
+                do {
+                    try FileManager.default.moveItem(at:file.url,to:target)
+                    return ShelfFile(id:file.id,url:target,added:file.added)
+                } catch {return nil}
+            }
+            DispatchQueue.main.async {
+                guard let self else{return}
+                for item in moved {
+                    if let i=self.files.firstIndex(where:{$0.id==item.id}) {self.files[i]=item}
+                }
+                if !moved.isEmpty {self.didChange?(false)}
+                completion(moved.count)
+            }
+        }
     }
 
     func addClipboardItem(_ item: ClipboardShelfItem, completion: ((ShelfFile) -> Void)? = nil) {
@@ -558,9 +589,41 @@ final class FileShelfDropTarget: NSView {
 private final class FileShelfTable: NSTableView {
     var preview: (() -> Void)?
     var deleteSelection: (() -> Void)?
+    var selectionModeActive: (() -> Bool)?
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with event: NSEvent) {
         window?.makeKey()
+        if selectionModeActive?() == true, event.clickCount == 1,
+           !event.modifierFlags.contains(.shift), !event.modifierFlags.contains(.command) {
+            let point = convert(event.locationInWindow, from: nil)
+            let clicked = row(at: point)
+            if clicked >= 0 {
+                // Let direct clicks on the row's checkbox button trigger its own toggle once.
+                if let hit = hitTest(point), hit is NSButton {
+                    super.mouseDown(with: event)
+                    return
+                }
+                let start = event.locationInWindow
+                while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) {
+                    if next.type == .leftMouseUp {
+                        if isRowSelected(clicked) {
+                            deselectRow(clicked)
+                        } else {
+                            selectRowIndexes(IndexSet(integer: clicked), byExtendingSelection: true)
+                        }
+                        return
+                    }
+                    if hypot(next.locationInWindow.x - start.x, next.locationInWindow.y - start.y) > 4 {
+                        if !isRowSelected(clicked) {
+                            selectRowIndexes(IndexSet(integer: clicked), byExtendingSelection: true)
+                        }
+                        super.mouseDown(with: event)
+                        return
+                    }
+                }
+                return
+            }
+        }
         super.mouseDown(with: event)
     }
     override func keyDown(with event: NSEvent) {
@@ -574,8 +637,12 @@ private final class FileShelfTable: NSTableView {
 private final class FileShelfSelectionRow: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
         guard isSelected else { return }
-        NSColor.labelColor.withAlphaComponent(0.085).setFill()
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 7, yRadius: 7).fill()
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 2), xRadius: 7, yRadius: 7)
+        NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
+        path.fill()
+        NSColor.controlAccentColor.withAlphaComponent(0.32).setStroke()
+        path.lineWidth = 0.6
+        path.stroke()
     }
     override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
 }
@@ -587,6 +654,8 @@ final class FileShelfListView: NSView, NSTableViewDataSource, NSTableViewDelegat
     private let summary = NSTextField(labelWithString: "")
     private let selectButton = NSButton()
     private let deleteButton = NSButton()
+    private let localAIButton = NSButton()
+    private let toolboxButton = NSButton()
     private let deliveryButton = NSButton()
     private let airDropButton = NSButton()
     private var airDropVisible = false
@@ -604,6 +673,8 @@ final class FileShelfListView: NSView, NSTableViewDataSource, NSTableViewDelegat
     var remove: ((ShelfFile) -> Void)?
     var menuTracking: ((Bool) -> Void)?
     var preview: ((ShelfFile) -> Void)?
+    var localAI: (([ShelfFile]) -> Void)?
+    var toolbox: (([ShelfFile]) -> Void)?
     var selectionChanged: ((ShelfFile?) -> Void)?
     var undo: (() -> Void)?
     var dismiss: (() -> Void)?
@@ -641,9 +712,12 @@ final class FileShelfListView: NSView, NSTableViewDataSource, NSTableViewDelegat
         table.doubleAction = #selector(showPreview)
         table.preview = { [weak self] in self?.showPreview() }
         table.deleteSelection = { [weak self] in self?.removeSelection() }
+        table.selectionModeActive = { [weak self] in self?.selectionMode == true }
         let menu = NSMenu()
         menu.delegate = self
-        for (title, action) in [("快速预览", #selector(showPreview)), ("在 Finder 中显示", #selector(revealFile)),
+        for (title, action) in [("用本地 AI 分析 / 重命名…", #selector(openLocalAI)),
+                                ("用百宝箱处理…", #selector(openToolbox)),
+                                ("快速预览", #selector(showPreview)), ("在 Finder 中显示", #selector(revealFile)),
                                 ("移除暂存副本", #selector(removeSelection))] {
             let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
             item.target = self
@@ -662,6 +736,8 @@ final class FileShelfListView: NSView, NSTableViewDataSource, NSTableViewDelegat
         summary.textColor = .secondaryLabelColor
         configure(selectButton, "checklist", "进入多选", #selector(toggleSelection))
         configure(deleteButton, "trash", "删除选中的暂存文件", #selector(removeSelection))
+        configure(localAIButton, "sparkles", "剪贴板 / 文件本地 AI 助手", #selector(openLocalAI))
+        configure(toolboxButton, "wand.and.stars", "用百宝箱处理选中文件", #selector(openToolbox))
         configure(deliveryButton, "ellipsis.circle", "投递选中的文件", #selector(showDeliveryMenu(_:)))
         configure(airDropButton, "airplay.audio", "隔空投送选中的文件", #selector(shareViaAirDrop(_:)))
         airDropButton.isHidden = true
@@ -670,7 +746,7 @@ final class FileShelfListView: NSView, NSTableViewDataSource, NSTableViewDelegat
         undoButton.font = .systemFont(ofSize: 11, weight: .medium)
         undoButton.target = self
         undoButton.action = #selector(restoreTaken)
-        for view in [summary, selectButton, deleteButton, deliveryButton, airDropButton, undoButton, closeButton] { addSubview(view) }
+        for view in [summary, selectButton, deleteButton, localAIButton, toolboxButton, deliveryButton, airDropButton, undoButton, closeButton] { addSubview(view) }
     }
     required init?(coder: NSCoder) { nil }
 
@@ -682,8 +758,11 @@ final class FileShelfListView: NSView, NSTableViewDataSource, NSTableViewDelegat
         scroll.isHidden = message != nil
         summary.isHidden = message != nil
         selectButton.isHidden = message != nil || files.isEmpty
-        deleteButton.isHidden = selectButton.isHidden
-        deliveryButton.isHidden = selectButton.isHidden
+        localAIButton.isHidden = message != nil
+        deleteButton.isHidden = !selectionMode || message != nil || files.isEmpty
+        toolboxButton.isHidden = selectButton.isHidden || table.numberOfSelectedRows == 0
+        deliveryButton.isHidden = selectButton.isHidden || table.numberOfSelectedRows == 0
+        airDropButton.isHidden = true
         undoButton.isHidden = message != nil || undoCount == 0
         undoButton.title = "已取出 \(undoCount) 项 · 撤销取出"
         if self.files != files {
@@ -737,12 +816,15 @@ final class FileShelfListView: NSView, NSTableViewDataSource, NSTableViewDelegat
         label.frame = NSRect(x: 8, y: (bounds.height - 16) / 2, width: max(0, bounds.width - 38), height: 16)
         let iconY = bounds.height - 27
         closeButton.frame = NSRect(x: bounds.width - 26, y: iconY, width: 20, height: 22)
-        deleteButton.frame = NSRect(x: bounds.width - 49, y: selectionMode ? (undoCount > 0 ? 29 : 5) : iconY, width: 20, height: 22)
-        let selectX = bounds.width - (selectionMode ? 49 : 72)
+        deleteButton.frame = NSRect(x: bounds.width - 26, y: undoCount > 0 ? 29 : 5, width: 20, height: 22)
+        let selectX = bounds.width - 49
         selectButton.frame = NSRect(x: selectX, y: iconY, width: 20, height: 22)
         deliveryButton.frame = NSRect(x: selectX - 23, y: iconY, width: 20, height: 22)
-        airDropButton.frame = NSRect(x: selectX - 46, y: iconY, width: 20, height: 22)
-        let firstControl = airDropButton.isHidden ? deliveryButton.frame.minX : airDropButton.frame.minX
+        toolboxButton.frame = NSRect(x: selectX - 46, y: iconY, width: 20, height: 22)
+        let aiX = toolboxButton.isHidden ? (selectButton.isHidden ? closeButton.frame.minX - 23 : selectX - 23) : (selectX - 69)
+        localAIButton.frame = NSRect(x: aiX, y: iconY, width: 20, height: 22)
+        airDropButton.frame = .zero
+        let firstControl = localAIButton.isHidden ? (toolboxButton.isHidden ? selectButton.frame.minX : toolboxButton.frame.minX) : localAIButton.frame.minX
         summary.frame = NSRect(x: inset, y: bounds.height - 24, width: max(0, firstControl - inset - 5), height: 15)
     }
 
@@ -816,45 +898,43 @@ final class FileShelfListView: NSView, NSTableViewDataSource, NSTableViewDelegat
 
     private func updateSelectionSummary() {
         let count = table.numberOfSelectedRows
-        summary.stringValue = count > 0 ? "已选 \(count) 项" : "最近文件"
+        let hasFiles = message == nil && !files.isEmpty
+        summary.stringValue = count > 0 ? "已选 \(count) 项" : "暂存文件"
+        deleteButton.isHidden = !selectionMode || !hasFiles
         deleteButton.isEnabled = count > 0
-        deliveryButton.isEnabled = count > 0 && !deliveryBusy
-        let showAirDrop = count > 0 && message == nil
-        if airDropVisible != showAirDrop {
-            airDropVisible = showAirDrop
-            needsLayout = true
-            if window?.isVisible == true && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-                if airDropButton.isHidden { airDropButton.alphaValue = 0 }
-                airDropButton.isHidden = false
-                NSAnimationContext.runAnimationGroup {
-                    $0.duration = 0.16
-                    $0.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                    airDropButton.animator().alphaValue = showAirDrop ? 1 : 0
-                } completionHandler: { [weak self] in
-                    guard let self, self.airDropVisible == showAirDrop else { return }
-                    self.airDropButton.isHidden = !showAirDrop
-                    self.needsLayout = true
-                }
-            } else {
-                airDropButton.isHidden = !showAirDrop
-                airDropButton.alphaValue = showAirDrop ? 1 : 0
-            }
-        }
-        airDropButton.isEnabled = count > 0 && !deliveryBusy
+        let showActions = hasFiles && count > 0
+        let changedVisibility = toolboxButton.isHidden == showActions || deliveryButton.isHidden == showActions
+        toolboxButton.isHidden = !showActions
+        toolboxButton.isEnabled = showActions && !deliveryBusy
+        deliveryButton.isHidden = !showActions
+        deliveryButton.isEnabled = showActions && !deliveryBusy
+        localAIButton.isHidden = message != nil
+        localAIButton.toolTip = showActions ? "用本地 AI 分析 / 重命名选中文件" : "剪贴板本地 AI 助手（翻译/总结/润色/解释报错）"
+        localAIButton.setAccessibilityLabel(localAIButton.toolTip)
+        airDropButton.isHidden = true
+        if changedVisibility { needsLayout = true }
     }
 
     @objc private func showDeliveryMenu(_ sender: NSButton) {
         guard !selectedFiles.isEmpty, !deliveryBusy else { return }
         let menu = NSMenu()
         menu.autoenablesItems = false
-        let commands: [(ShelfDelivery.Action, String, String)] = [(.copyToDownloads, "复制到下载", "arrow.down.to.line"),
-            (.zip, "打包成 ZIP…", "archivebox"), (.share, "共享…", "square.and.arrow.up")]
+        let commands: [(ShelfDelivery.Action, String, String)] = [
+            (.airDrop, "隔空投送…", "airplay.audio"),
+            (.copyToDownloads, "复制到下载", "arrow.down.to.line"),
+            (.zip, "打包成 ZIP…", "archivebox"),
+            (.share, "共享…", "square.and.arrow.up")
+        ]
         for (action, title, icon) in commands {
             let item = menu.addItem(withTitle: title, action: #selector(deliverFiles(_:)), keyEquivalent: "")
             item.target = self
             item.tag = action.rawValue
             item.image = GlassMetrics.symbol(icon, label: title)
         }
+        menu.addItem(.separator())
+        let removeItem = menu.addItem(withTitle: "移除暂存副本", action: #selector(removeSelection), keyEquivalent: "")
+        removeItem.target = self
+        removeItem.image = GlassMetrics.symbol("trash", label: "移除暂存副本")
         menuTracking?(true)
         menu.popUp(positioning: nil, at: NSPoint(x: sender.bounds.minX, y: sender.bounds.minY), in: sender)
         menuTracking?(false)
@@ -915,6 +995,16 @@ final class FileShelfListView: NSView, NSTableViewDataSource, NSTableViewDelegat
         guard let index = candidates.firstIndex(where: { $0.id == id }),
               candidates.indices.contains(index + direction) else { return nil }
         return candidates[index + direction]
+    }
+
+    @objc private func openLocalAI() {
+        localAI?(selectedFiles)
+    }
+
+    @objc private func openToolbox() {
+        let targets = selectedFiles.isEmpty ? (files.first.map { [$0] } ?? []) : selectedFiles
+        guard !targets.isEmpty else { return }
+        toolbox?(targets)
     }
 
     @objc private func showPreview() {
@@ -999,8 +1089,8 @@ private final class FileShelfRow: NSTableCellView {
         selectionMode = value
         if value { showReveal(false) }
         selector.image = NSImage(systemSymbolName: selected ? "checkmark.circle.fill" : "circle", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
-        selector.contentTintColor = selected ? .labelColor : .secondaryLabelColor
+            .withSymbolConfiguration(.init(pointSize: 14, weight: selected ? .semibold : .regular))
+        selector.contentTintColor = selected ? .controlAccentColor : .tertiaryLabelColor
         selector.setAccessibilityLabel(label.stringValue)
         selector.setAccessibilityValue(selected ? 1 : 0)
         let animated = changed && animate && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -1109,6 +1199,10 @@ final class FileShelfQuickPreview: NSView {
         viewer?.frame = NSRect(x: 7, y: 7, width: max(0, bounds.width - 14), height: max(0, bounds.height - 38))
     }
     @objc private func closePreview() { close?() }
+}
+
+final class ShelfEntryButton: NSButton {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 final class ShelfFeedbackButton: NSButton {

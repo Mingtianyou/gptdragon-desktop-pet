@@ -130,8 +130,6 @@ private struct TaskFileGroup {
     let turnID: String
     let title: String
     let files: [URL]
-    var remaining: TimeInterval = 60
-    var expires: Date?
     var saved: Set<URL> = []
     var pending: Set<URL> = []
     var failed: Set<URL> = []
@@ -196,7 +194,7 @@ private final class TaskResultList: NSView {
             document.addSubview(saveAll)
             y += 25
             for file in group.files {
-                let open = TaskResultAction(frame: NSRect(x: 3, y: y, width: 202, height: 27))
+                let open = TaskResultAction(frame: NSRect(x: 3, y: y, width: 180, height: 27))
                 open.image = NSWorkspace.shared.icon(forFile: file.path)
                 open.imageScaling = .scaleProportionallyDown
                 open.imagePosition = .imageLeading
@@ -215,6 +213,14 @@ private final class TaskResultList: NSView {
                 add.toolTip = label
                 add.isEnabled = !saved && !pending
                 add.perform = { [weak self] in self?.save?(group.turnID, [file]) }
+                let launch = TaskResultAction(frame: NSRect(x: 183, y: y, width: 26, height: 27))
+                launch.image = NSImage(systemSymbolName: "arrow.up.right.square", accessibilityDescription: "打开文件")
+                launch.toolTip = "打开文件"
+                launch.perform = {
+                    if DeliveryFiles.canOpen(file), NSWorkspace.shared.open(file) { return }
+                    NSWorkspace.shared.activateFileViewerSelecting([file])
+                }
+                document.addSubview(launch)
                 document.addSubview(open)
                 document.addSubview(add)
                 y += 27
@@ -238,202 +244,36 @@ private final class TaskResultList: NSView {
 
 final class TaskFileResults {
     private weak var owner: NSWindow?
-    private let button = TaskResultAction()
-    private let icon = NSImageView()
-    private let orb: NSView
-    private let seed: NSView
-    private let neck: NSView
-    private let canvas: NSView
-    private let entry: FloatingGlassPanel
     private var list: TaskResultList?
     private(set) var listPanel: FloatingGlassPanel?
     private var listGlass: NSView?
     private var groups: [TaskFileGroup] = []
-    private var motion: Timer?
-    private var expiration: Timer?
     private var monitors: [Any] = []
-    private var progress: CGFloat = 0
     private var destination = NSRect.zero
-    private var card = NSRect.zero
     private var visible = NSRect.zero
-    private var right = true
-    private var connected = false
-    private var blocked = true
-    private var pendingSplit = false
-    private var separating = false
+    var turnID: String? { groups.first?.turnID }
     var clear: Bool
     var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    var preview: ((URL, NSWindow) -> Void)?
+    var preview: ((URL, FloatingGlassPanel) -> Void)?
     var closePreview: (() -> Void)?
     var save: (([URL], @escaping (Set<URL>) -> Void) -> Void)?
-    var glassSurfaces: [NSView] { [orb, seed, neck] + (listGlass.map { [$0] } ?? []) }
-    var hasFiles: Bool { !groups.isEmpty }
-
-    init(owner: NSWindow, clear: Bool) {
-        self.owner = owner
-        self.clear = clear
-        canvas = NSView()
-        canvas.autoresizingMask = [.width, .height]
-        let entryContent: NSView
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectContainerView()
-            glass.spacing = 14
-            glass.contentView = canvas
-            entryContent = glass
-        } else { entryContent = canvas }
-        let content = NSView()
-        content.addSubview(icon)
-        icon.image = NSImage(systemSymbolName: "doc.on.doc", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 12, weight: .semibold))
-        icon.contentTintColor = .labelColor
-        orb = makeGlass(content: content, radius: 14, clear: clear, textSurface: true, tintStrength: 0, interactiveEffect: false)
-        seed = makeGlass(content: NSView(), radius: 8, clear: clear, interactiveEffect: false)
-        neck = makeGlass(content: NSView(), radius: 4, clear: clear, interactiveEffect: false)
-        for view in [seed, neck, orb] { canvas.addSubview(view) }
-        button.setAccessibilityLabel("本次任务文件")
-        button.toolTip = "本次任务文件"
-        canvas.addSubview(button)
-        entry = makeFilePanel(parent: owner, content: entryContent, cancel: {})
-        entry.keyAllowed = false
-        button.perform = { [weak self] in self?.toggleList() }
-    }
-
-    func add(turnID: String, title: String, files: [URL]) {
-        guard !files.isEmpty, !groups.contains(where: { $0.turnID == turnID }) else { return }
-        if progress == 0 { pendingSplit = true }
-        groups.insert(TaskFileGroup(turnID: turnID, title: title, files: files), at: 0)
-        refreshList()
-        refreshVisibility()
-    }
-
-    func position(card: NSRect, visible: NSRect, blocked: Bool, connected: Bool) {
-        self.card = card
+    var glassSurfaces: [NSView] { listGlass.map { [$0] } ?? [] }
+    init(owner: NSWindow, clear: Bool) { self.owner = owner; self.clear = clear }
+    func reset() { closeList(); groups.removeAll() }
+    func position(anchor: NSRect, visible: NSRect, blocked: Bool, connected: Bool) {
+        guard !blocked, connected else { closeList(); return }
+        destination = anchor
         self.visible = visible
-        self.blocked = blocked
-        self.connected = connected
-        let bounds = visible.insetBy(dx: 6, dy: 5)
-        right = bounds.maxX - card.maxX >= card.minX - bounds.minX
-        let x = right ? card.maxX + 5 : card.minX - 33
-        destination = NSRect(x: min(max(x, bounds.minX), bounds.maxX - 28),
-                             y: min(max(card.midY - 14, bounds.minY), bounds.maxY - 28), width: 28, height: 28)
-        if blocked { closeList() }
-        refreshVisibility()
-        if progress > 0 { render() }
         positionList()
     }
-
-    func reset() {
-        groups.removeAll()
-        pendingSplit = false
-        closeList()
-        refreshVisibility()
-    }
-
-    private func refreshVisibility() {
-        let now = Date()
-        if listPanel == nil {
-            groups.removeAll { $0.expires.map { $0 <= now } == true }
-        }
-        let show = !blocked && !groups.isEmpty && !destination.isEmpty
-        if show && listPanel == nil {
-            for index in groups.indices where groups[index].expires == nil {
-                groups[index].expires = now.addingTimeInterval(groups[index].remaining)
-            }
-        }
-        expiration?.invalidate()
-        if let expires = groups.compactMap(\.expires).min() {
-            let timer = Timer(timeInterval: max(0.01, expires.timeIntervalSinceNow), repeats: false) { [weak self] _ in
-                self?.refreshVisibility()
-            }
-            expiration = timer
-            RunLoop.main.add(timer, forMode: .common)
-        }
-        let target: CGFloat = show ? 1 : 0
-        if blocked {
-            motion?.invalidate()
-            motion = nil
-            motionTarget = 0
-            progress = 0
-            separating = false
-            render()
-        } else if motion == nil ? progress != target : motionTarget != target {
-            animate(to: target)
-        }
-    }
-
-    private var motionTarget: CGFloat = 0
-    private func animate(to target: CGFloat) {
-        motion?.invalidate()
-        motionTarget = target
-        separating = target == 1 && pendingSplit && connected && !reduceMotion
-        if target == 1 { pendingSplit = false }
-        let from = progress
-        let start = ProcessInfo.processInfo.systemUptime
-        let duration: TimeInterval = reduceMotion ? 0.12 : (separating ? 0.54 : 0.18)
-        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
-            let t = CGFloat(min(1, (ProcessInfo.processInfo.systemUptime - start) / duration))
-            self.progress = from + (target - from) * (t * t * (3 - 2 * t))
-            self.render()
-            if t >= 1 { timer.invalidate(); self.motion = nil }
-        }
-        motion = timer
-        RunLoop.main.add(timer, forMode: .common)
-    }
-
-    private func render() {
-        guard progress > 0, let owner else {
-            entry.parent?.removeChildWindow(entry)
-            entry.orderOut(nil)
-            return
-        }
-        var sphere = destination
-        var bridge: NSRect?
-        if separating && progress < 1 {
-            let diameter: CGFloat = 12 + 16 * progress
-            let direction: CGFloat = right ? 1 : -1
-            let edge = right ? card.maxX : card.minX
-            let offset = connected ? (diameter / 2 + 5) * (1 - progress) : 0
-            sphere = NSRect(x: destination.midX - diameter / 2 - direction * offset,
-                            y: destination.midY - diameter / 2, width: diameter, height: diameter)
-            if connected, progress < 0.85 {
-                let width = max(1, abs(sphere.midX - edge))
-                let height = max(2, 11 * (1 - progress))
-                bridge = NSRect(x: min(sphere.midX, edge), y: destination.midY - height / 2, width: width, height: height)
-            }
-        }
-        let bump: NSRect? = bridge.map { _ in
-            NSRect(x: right ? card.maxX : card.minX - 9, y: destination.midY - 8, width: 9, height: 16)
-        }
-        let frame = sphere.union(bridge ?? sphere).union(bump ?? sphere).insetBy(dx: -2, dy: -2)
-        if entry.frame != frame { entry.setFrame(frame, display: true) }
-        func local(_ rect: NSRect) -> NSRect { rect.offsetBy(dx: -frame.minX, dy: -frame.minY) }
-        orb.frame = local(sphere)
-        setGlassRadius(orb, radius: sphere.width / 2)
-        icon.frame = NSRect(x: (sphere.width - 14) / 2, y: (sphere.height - 14) / 2, width: 14, height: 14)
-        icon.alphaValue = min(1, progress * 1.5)
-        neck.isHidden = bridge == nil
-        seed.isHidden = bump == nil
-        if let bridge { neck.frame = local(bridge); setGlassRadius(neck, radius: bridge.height / 2) }
-        if let bump { seed.frame = local(bump) }
-        button.frame = orb.frame
-        entry.alphaValue = separating ? min(1, progress * 1.6) : progress
-        entry.ignoresMouseEvents = progress < 0.92
-        if entry.parent == nil {
-            owner.addChildWindow(entry, ordered: .above)
-            entry.orderFrontRegardless()
-        }
-    }
-
-    private func toggleList() {
+    func toggle(turnID: String, title: String, files: [URL], anchor: NSRect, visible: NSRect) {
         if listPanel != nil { closeList(); return }
-        guard let owner, !groups.isEmpty else { return }
-        let now = Date()
-        for index in groups.indices {
-            groups[index].remaining = max(5, groups[index].expires?.timeIntervalSince(now) ?? 60)
-            groups[index].expires = nil
+        guard let owner, !files.isEmpty else { return }
+        destination = anchor
+        self.visible = visible
+        if self.turnID != turnID || groups.first?.files != files {
+            groups = [TaskFileGroup(turnID: turnID, title: title, files: files)]
         }
-        expiration?.invalidate()
         let content = TaskResultList(frame: .zero)
         content.preview = { [weak self] url in
             guard let self, let panel = self.listPanel else { return }
@@ -456,7 +296,8 @@ final class TaskFileResults {
         revealFilePanel(panel, from: owner, reduceMotion: reduceMotion)
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         if let token = NSEvent.addLocalMonitorForEvents(matching: clicks, handler: { [weak self] event in
-            if let self, self.listPanel != nil, event.window !== self.entry, event.window !== self.listPanel,
+            if let self, self.listPanel != nil, event.window !== self.listPanel,
+               !(event.window === self.owner && self.destination.contains(owner.convertPoint(toScreen: event.locationInWindow))),
                event.window?.parent !== self.listPanel { self.closeList() }
             return event
         }) { monitors.append(token) }
@@ -473,7 +314,6 @@ final class TaskFileResults {
         listGlass = nil
         monitors.forEach(NSEvent.removeMonitor)
         monitors.removeAll()
-        refreshVisibility()
         dismissFilePanel(panel, reduceMotion: reduceMotion)
     }
 
@@ -487,8 +327,8 @@ final class TaskFileResults {
         let preferred = list.preferredSize
         let bounds = visible.insetBy(dx: 6, dy: 6)
         let size = PetPlacement.fit(preferred, in: visible)
-        let x = right ? max(destination.minX, card.maxX + 5) : min(destination.maxX, card.minX - 5) - size.width
-        let y = destination.minY - size.height - 5
+        let x = destination.midX - size.width / 2
+        let y = destination.minY - size.height - 20 >= bounds.minY ? destination.minY - size.height - 20 : destination.maxY + 20
         let frame = NSRect(x: min(max(bounds.minX, x), bounds.maxX - size.width),
                            y: min(max(bounds.minY, y), bounds.maxY - size.height), width: size.width, height: size.height)
         if panel.frame != frame { panel.setFrame(frame, display: true) }

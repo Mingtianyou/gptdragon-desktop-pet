@@ -11,6 +11,7 @@ final class NativeApprovalBridge {
         let labels: [String]
         let url: URL?
         let enabled: Bool?
+        let selected: Bool
         let children: [Node]
         let complete: Bool
     }
@@ -43,13 +44,25 @@ final class NativeApprovalBridge {
         let details: [String]
         let buttons: [String: AXUIElement]
         var question: LiveReviewNotice?
+        var commandDisclosure: AXUIElement?
+
+        func describesSameRequest(as other: Card) -> Bool {
+            CFEqual(window, other.window) && thread == other.thread && title == other.title && details == other.details &&
+                question?.questionID == other.question?.questionID && Set(buttons.keys) == Set(other.buttons.keys)
+        }
 
         func matches(_ other: Card) -> Bool {
-            guard CFEqual(window, other.window), thread == other.thread, title == other.title, details == other.details,
-                  question?.questionID == other.question?.questionID,
-                  Set(buttons.keys) == Set(other.buttons.keys) else { return false }
+            guard describesSameRequest(as: other) else { return false }
             if buttons.isEmpty { return CFEqual(element, other.element) }
+            if question?.questionID != nil { return true }
             return buttons.allSatisfy { key, button in other.buttons[key].map { CFEqual(button, $0) } == true }
+        }
+
+        func submissionButton(for decision: String, in current: [Card]) -> AXUIElement? {
+            let matches = current.filter(describesSameRequest)
+            guard matches.count == 1, let expected = buttons[decision], let button = matches[0].buttons[decision],
+                  question?.questionID != nil || CFEqual(expected, button) else { return nil }
+            return button
         }
 
         func review(id: String) -> LiveReview {
@@ -77,6 +90,7 @@ final class NativeApprovalBridge {
     private var attempted: Card?
     private var questionSubmission: (card: Card, id: String, answer: String)?
     private var confirmedAnswers: [String: String] = [:]
+    private var openedCommandDetails: Set<String> = []
     private(set) var reviews: [LiveReview] = []
     private(set) var trusted = false
     private var lastScan: (time: Date, threads: Set<String>)?
@@ -109,6 +123,7 @@ final class NativeApprovalBridge {
             if questionSubmission != nil { submitting = false }
             questionSubmission = nil
             reviews = []
+            openedCommandDetails.removeAll()
             status = "后台审批测试 · 等待 Codex 发起请求"
         }
         if changed { onChange?() }
@@ -118,13 +133,28 @@ final class NativeApprovalBridge {
         }
         guard allowed, let pid, !reading, !submitting,
               !notices.isEmpty || !cards.isEmpty || chats.contains(where: { $0.turn?.status == .inProgress }) else { return }
+        let liveCommands = Dictionary(grouping: notices.filter { $0.kind == .command }, by: \.thread)
+        let commandKeys = Set(liveCommands.values.flatMap { $0.map(\.call) })
+        openedCommandDetails.formIntersection(commandKeys)
+        let alreadyOpened = openedCommandDetails
         reading = true
         queue.async { [weak self] in
             let next = Self.scan(pid: pid, chats: chats, aliases: aliases, notices: notices)
+            var opened: Set<String> = []
+            let byThread = Dictionary(grouping: next.cards.filter { $0.commandDisclosure != nil }, by: \.thread)
+            for (thread, matches) in byThread where matches.count == 1 {
+                guard let requests = liveCommands[thread], requests.count == 1, let request = requests.first,
+                      !alreadyOpened.contains(request.call), let button = matches[0].commandDisclosure,
+                      Self.canPress(button) else { continue }
+                _ = AXUIElementPerformAction(button, kAXPressAction as CFString)
+                opened.insert(request.call)
+            }
+            let openedDetails = opened
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.reading = false
                 guard self.target == pid, self.trusted, !self.submitting else { return }
+                self.openedCommandDetails.formUnion(openedDetails)
                 self.receive(next)
             }
         }
@@ -135,21 +165,26 @@ final class NativeApprovalBridge {
         return attempted?.matches(card) != true
     }
 
+    func requiresHandoff(_ review: LiveReview) -> Bool {
+        guard let attempted, let card = cards.first(where: { $0.id == review.requestKey })?.card else { return false }
+        return attempted.matches(card)
+    }
+
     func submit(_ review: LiveReview, decision: String) {
         guard canSubmit(review), let pid = target, AXIsProcessTrusted(),
               let card = cards.first(where: { $0.id == review.requestKey })?.card,
-              let button = card.buttons[decision] else { return }
+              card.buttons[decision] != nil else { return }
         let chats = self.chats, aliases = self.aliases, notices = self.notices
         submitting = true
         status = "正在提交到 Codex"
         onChange?()
         queue.async { [weak self] in
             let latest = Self.scan(pid: pid, chats: chats, aliases: aliases, notices: notices)
-            let live = latest.cards.filter(card.matches)
-            guard live.count == 1, let current = live.first?.buttons[decision], CFEqual(current, button),
-                  Self.canPress(current) else {
+            guard let current = card.submissionButton(for: decision, in: latest.cards), Self.canPress(current) else {
                 DispatchQueue.main.async {
-                    self?.finish(pid: pid, status: "审批控件已更新，请核对后再试", next: latest.cards)
+                    guard let self else { return }
+                    if self.target == pid { self.attempted = card }
+                    self.finish(pid: pid, status: "审批控件已更新，请在 Codex 核对", next: latest.cards)
                 }
                 return
             }
@@ -158,7 +193,9 @@ final class NativeApprovalBridge {
             guard let self else { return }
             guard result == .success || result == .cannotComplete else {
                 DispatchQueue.main.async { [weak self] in
-                    self?.finish(pid: pid, status: "提交未确认 · 请核对后重试", next: nil)
+                    guard let self else { return }
+                    if self.target == pid { self.attempted = card }
+                    self.finish(pid: pid, status: "提交未确认 · 请在 Codex 查看", next: nil)
                 }
                 return
             }
@@ -239,7 +276,7 @@ final class NativeApprovalBridge {
 
     private static let nodeAttributes = [kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
                                          kAXValueAttribute, kAXURLAttribute, kAXEnabledAttribute, kAXChildrenAttribute,
-                                         "AXChildrenInNavigationOrder"]
+                                         "AXChildrenInNavigationOrder", kAXSelectedAttribute]
 
     private static func attribute(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
         var result: CFTypeRef?
@@ -292,7 +329,7 @@ final class NativeApprovalBridge {
                 read($0, depth: depth + 1, deadline: deadline, remaining: &remaining)
             }
             return Node(element: element, role: role, labels: labels, url: url,
-                        enabled: row[5] as? Bool, children: children.reversed(),
+                        enabled: row[5] as? Bool, selected: row[8] as? Bool == true, children: children.reversed(),
                         complete: children.count == elements.count && children.allSatisfy(\.complete))
         }
         let ids = Set(chats.map(\.id))
@@ -308,8 +345,22 @@ final class NativeApprovalBridge {
                 if canonical.count == 1 { return canonical.first?.key }
             }
             // The primary window title can be used only when it identifies one known conversation.
-            let title = normalizeWindowTitle(window.labels.first ?? "")
-            let matches = chats.filter { !$0.title.isEmpty && $0.title == title }
+            func headings(_ node: Node, inHeader: Bool = false) -> [String] {
+                let header = inHeader || [kAXToolbarRole, "AXLandmarkBanner"].contains(node.role)
+                let selectedRow = node.selected && [kAXRowRole, "AXTab", "AXListItem", "AXLink"].contains(node.role)
+                let hasHeaderText = header && [kAXHeadingRole, kAXToolbarRole, kAXStaticTextRole].contains(node.role)
+                var titles = selectedRow || hasHeaderText ? node.labels : []
+                if selectedRow {
+                    let labels = node.labels + node.children.prefix(6).flatMap(\.labels)
+                    if let title = sidebarApprovalTitle(labels: labels, knownTitles: chats.map(\.title)) { titles.append(title) }
+                }
+                return titles + node.children.flatMap { headings($0, inHeader: header) }
+            }
+            let windowTitle = normalizeWindowTitle(window.labels.first ?? "")
+            let nativeMatches = chats.filter { !$0.title.isEmpty && $0.title == windowTitle }
+            if nativeMatches.count == 1 { return nativeMatches.first?.id }
+            let titles = Set(headings(area).map(normalizeWindowTitle))
+            let matches = chats.filter { !$0.title.isEmpty && titles.contains($0.title) }
             return matches.count == 1 ? matches.first?.id : nil
         }
         let knownTitles = Dictionary(grouping: chats, by: \.title)
@@ -329,30 +380,37 @@ final class NativeApprovalBridge {
         func nativeQuestion(in area: Node, window: AXUIElement, notice: LiveReviewNotice) -> Card? {
             guard let title = notice.questions.first, notice.questionID != nil,
                   (2...8).contains(notice.options.count), Set(notice.options).count == notice.options.count else { return nil }
-            let options = Set(notice.options)
-            func locate(_ node: Node) -> (texts: [String], radios: [(String, AXUIElement)], cards: [Card], size: Int) {
-                if node.role == kAXRadioButtonRole {
-                    let option = node.enabled != false ? node.labels.first(where: options.contains) : nil
-                    return ([], [(option ?? "", node.element)], [], 1)
+            func locate(_ node: Node) -> (texts: [String], controls: [(String, AXUIElement)], cards: [Card], size: Int) {
+                let isChoiceRole = [kAXRadioButtonRole, kAXButtonRole, "AXMenuItem"].contains(node.role)
+                let texts = textRoles.contains(node.role) || [kAXGroupRole, "AXSection"].contains(node.role)
+                    ? Array(node.labels.prefix(1)) : []
+                if isChoiceRole, node.enabled != false {
+                    let labels = node.labels + node.children.flatMap { $0.labels + $0.children.flatMap(\.labels) }
+                    if let option = questionOption(labels: labels, options: notice.options) {
+                        return ([], [(option, node.element)], [], 1)
+                    }
                 }
                 let children = node.children.map(locate)
-                let texts = (textRoles.contains(node.role) ? node.labels : []) + children.flatMap(\.texts)
-                let radios = children.flatMap(\.radios)
+                let allTexts = texts + children.flatMap(\.texts)
+                let controls = children.flatMap(\.controls)
                 let size = children.reduce(1) { $0 + $1.size }
                 var cards = children.flatMap(\.cards)
-                if cards.isEmpty, node.complete, size <= 160, node.role != "AXWebArea", node.role != kAXWindowRole,
-                   texts.contains(title), radios.count == options.count,
-                   Set(radios.map(\.0)) == options, radios.allSatisfy({ canPress($0.1) }) {
+                // Incomplete decorative children need not block a fully matched prompt and option set.
+                if cards.isEmpty, size <= 180, node.role != "AXWebArea", node.role != kAXWindowRole,
+                   controls.count == notice.options.count, Set(controls.map(\.0)) == Set(notice.options),
+                   containsQuestion(title, in: allTexts), controls.allSatisfy({ canPress($0.1) }) {
                     cards.append(Card(element: node.element, window: window, thread: notice.thread, title: title, details: [],
-                                      buttons: Dictionary(uniqueKeysWithValues: radios), question: notice))
+                                      buttons: Dictionary(uniqueKeysWithValues: controls), question: notice))
                 }
-                return (texts, radios, cards, size)
+                return (allTexts, controls, cards, size)
             }
             let matches = locate(area).cards
             return matches.count == 1 ? matches.first : nil
         }
         var result = Snapshot(windowCount: windows.count, requestedThreads: requestedThreads)
         var badgeCards: [Card] = []
+        var questionCards: [Card] = []
+        let questions = notices.filter { $0.kind == .question && $0.questionID != nil }
         let totalDeadline = ProcessInfo.processInfo.systemUptime + (requestedThreads.isEmpty ? 0.45 : 0.9)
         for candidate in candidates.prefix(requestedThreads.isEmpty ? 2 : 4) {
             let element = candidate.element
@@ -363,12 +421,19 @@ final class NativeApprovalBridge {
             let areas = webAreas(window)
             result.areaCount += areas.count
             for area in areas.isEmpty ? [window] : areas {
-                guard let thread = threadID(area: area, window: window) else { continue }
+                let mappedThread = threadID(area: area, window: window)
+                for question in questions {
+                    let identical = questions.filter { $0.questions == question.questions && Set($0.options) == Set(question.options) }
+                    guard mappedThread.map({ $0 == question.thread }) ?? (identical.count == 1),
+                          identical.filter({ $0.thread == question.thread }).count == 1 else { continue }
+                    if let card = nativeQuestion(in: area, window: element, notice: question) { questionCards.append(card) }
+                }
+                guard let thread = mappedThread else { continue }
                 result.threads.insert(thread)
                 let firstCard = result.cards.count
+                let matchingNotices = notices.filter { $0.thread == thread && $0.kind != .question }
                 let remainder = collect(area, window: element, thread: thread, found: &result.cards)
                 if !result.cards[firstCard...].contains(where: { !$0.buttons.isEmpty }) {
-                    let matchingNotices = notices.filter { $0.thread == thread && $0.kind != .question }
                     let tokens = approvalTokens(in: area)
                     result.decisionButtons += tokens.filter { $0.choice != nil }.count
                     if let card = reconcile(tokens, thread: thread,
@@ -386,11 +451,11 @@ final class NativeApprovalBridge {
                 } else {
                     result.decisionButtons += remainder.buttons.count + result.cards[firstCard...].reduce(0) { $0 + $1.buttons.count }
                 }
-                let questions = notices.filter { $0.thread == thread && $0.kind == .question && $0.questionID != nil }
-                for question in questions where questions.filter({ $0.questions == question.questions && $0.options == question.options }).count == 1 {
-                    if let card = nativeQuestion(in: area, window: element, notice: question) { result.cards.append(card) }
-                }
             }
+        }
+        for matches in Dictionary(grouping: questionCards, by: { $0.question?.questionID }).values where matches.count == 1 {
+            result.cards.append(matches[0])
+            result.threads.insert(matches[0].thread)
         }
         var spotted = Set(result.cards.filter { $0.question == nil }.map(\.thread))
         for card in badgeCards where spotted.insert(card.thread).inserted { result.cards.append(card) }
@@ -400,6 +465,7 @@ final class NativeApprovalBridge {
     private struct Content {
         var text: [String] = []
         var buttons: [(String, AXUIElement)] = []
+        var detailExpanders: [AXUIElement] = []
         var hasHiddenDetails = false
         var otherGrant = false
     }
@@ -408,6 +474,43 @@ final class NativeApprovalBridge {
         let label: String
         var button: AXUIElement? = nil
         var choice: String? { button == nil ? nil : decision(for: label) }
+    }
+
+    private static func reviewText(_ value: String) -> String {
+        value.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    static func questionOption(labels: [String], options: [String]) -> String? {
+        let original = Set(labels.map(reviewText))
+        let exact = options.filter { original.contains(reviewText($0)) }
+        if !exact.isEmpty { return exact.count == 1 ? exact.first : nil }
+        let suffixes = [" (Recommended)", " (推荐)", "（推荐）"]
+        func withoutRecommendation(_ value: String) -> String {
+            guard let suffix = suffixes.first(where: value.hasSuffix) else { return value }
+            return reviewText(String(value.dropLast(suffix.count)))
+        }
+        let stripped = Set(original.map(withoutRecommendation))
+        let matches = options.filter { stripped.contains(withoutRecommendation(reviewText($0))) }
+        return matches.count == 1 ? matches.first : nil
+    }
+
+    static func containsQuestion(_ question: String, in fragments: [String]) -> Bool {
+        let expected = reviewText(question)
+        guard !expected.isEmpty else { return false }
+        let text = fragments.map(reviewText)
+        for start in text.indices {
+            guard !text[start].isEmpty, expected.hasPrefix(text[start]) else { continue }
+            var spaced = text[start], joined = text[start]
+            for end in start ..< min(start + 24, text.count) {
+                if end > start {
+                    spaced += " " + text[end]
+                    joined += text[end]
+                }
+                if spaced == expected || joined == expected { return true }
+                if !expected.hasPrefix(spaced) && !expected.hasPrefix(joined) { break }
+            }
+        }
+        return false
     }
 
     static func sidebarApprovalTitle<S: Sequence>(labels: [String], knownTitles: S) -> String? where S.Element == String {
@@ -463,12 +566,18 @@ final class NativeApprovalBridge {
             return Card(element: deny, window: window, thread: thread, title: match.title, details: [], buttons: [:])
         }
         let decisions = tokens.indices.filter { tokens[$0].choice != nil }
-        guard decisions.count == 2, let first = decisions.first, let last = decisions.last, last - first <= 8,
-              let allowIndex = decisions.first(where: { tokens[$0].choice == "accept" }),
-              let denyIndex = decisions.first(where: { tokens[$0].choice == "decline" }),
-              let allow = tokens[allowIndex].button, let deny = tokens[denyIndex].button else { return nil }
+        let choices = decisions.compactMap { index -> (String, AXUIElement)? in
+            guard let choice = tokens[index].choice, let button = tokens[index].button else { return nil }
+            return (choice, button)
+        }
+        let kinds = Set(choices.map(\.0))
+        guard kinds.count == choices.count, (2...3).contains(choices.count), kinds.contains("decline"),
+              kinds.contains("accept") || kinds.contains("acceptForSession"),
+              let first = decisions.first, let last = decisions.last, last - first <= 8,
+              let button = tokens[first].button else { return nil }
         let before = tokens[max(0, first - 80) ..< first]
-        let text = before.filter { $0.button == nil }.map(\.label)
+        let visibleDetails = before.indices.filter { before[$0].button == nil }
+        let text = visibleDetails.map { before[$0].label }
         guard let heading = approvalHeading(in: text) else { return nil }
         let confirmedCategory: Bool
         switch notice?.kind {
@@ -477,12 +586,20 @@ final class NativeApprovalBridge {
         case .question, nil: confirmedCategory = false
         }
         let details = Array(text.dropFirst(heading.range.upperBound))
-        let canSubmit = confirmedCategory && (!details.isEmpty || heading.category == .fileSystem) &&
-            details.joined().count <= 3200 && details.allSatisfy { !$0.hasSuffix("…") && !$0.hasSuffix("...") } &&
-            !before.contains { $0.button != nil && detailExpanderLabels.contains($0.label) }
+        let mergedDetails = details.isEmpty ? (notice?.details ?? []) : details
+        let headingEndsAt = visibleDetails[heading.range.upperBound - 1]
+        let afterHeading = before[(headingEndsAt + 1)...]
+        let expanders = afterHeading.filter { $0.button != nil && detailExpanderLabels.contains($0.label) }
+        let trustedHeading = confirmedCategory || (heading.category != .generic && !mergedDetails.isEmpty)
+        let truncatedWithoutNotice = notice == nil && details.contains { $0.hasSuffix("…") || $0.hasSuffix("...") }
+        let canSubmit = trustedHeading && (!mergedDetails.isEmpty || heading.category == .fileSystem) &&
+            mergedDetails.joined().count <= 3200 && !truncatedWithoutNotice &&
+            expanders.isEmpty && choices.allSatisfy { canPress($0.1) }
         guard canSubmit || heading.category != .generic else { return nil }
-        return Card(element: allow, window: window, thread: thread, title: heading.title,
-                    details: canSubmit ? details : [], buttons: canSubmit ? ["accept": allow, "decline": deny] : [:])
+        let disclosure = confirmedCategory && heading.category == .command && expanders.count == 1 ? expanders.first?.button : nil
+        return Card(element: button, window: window, thread: thread, title: heading.title,
+                    details: mergedDetails, buttons: canSubmit ? Dictionary(uniqueKeysWithValues: choices) : [:],
+                    commandDisclosure: disclosure)
     }
 
     static func toolApprovalNotice(_ tokens: [(label: String, button: Bool)]) -> (title: String, denyIndex: Int)? {
@@ -511,6 +628,7 @@ final class NativeApprovalBridge {
             if let choice = token.choice { result.buttons.append((choice, element)) }
             result.otherGrant = ["Always allow", "Allow", "Accept", "始终允许", "总是允许", "允许", "接受", "同意"].contains(label)
             result.hasHiddenDetails = detailExpanderLabels.contains(label)
+            if result.hasHiddenDetails { result.detailExpanders.append(element) }
             if token.choice == nil, !result.otherGrant, !result.hasHiddenDetails { result.text.append(label) }
             return result
         } else if let label = textToken(in: node) {
@@ -523,6 +641,7 @@ final class NativeApprovalBridge {
             result.otherGrant = result.otherGrant || content.otherGrant
             result.text.append(contentsOf: content.text.prefix(max(0, 64 - result.text.count)))
             result.buttons.append(contentsOf: content.buttons)
+            result.detailExpanders.append(contentsOf: content.detailExpanders)
         }
         let kinds = result.buttons.map(\.0)
         guard [kAXGroupRole, "AXSection", "AXForm"].contains(node.role), node.complete, kinds.contains("decline"),
@@ -534,21 +653,35 @@ final class NativeApprovalBridge {
         }
         let canSubmit = heading.category.canSubmit && !result.hasHiddenDetails && Set(kinds).count == kinds.count &&
             (kinds.contains("accept") || kinds.contains("acceptForSession")) &&
-            (!details.isEmpty || heading.category == .fileSystem) && (heading.title + details.joined()).count <= 8000 &&
-            details.allSatisfy { !$0.hasSuffix("…") && !$0.hasSuffix("...") }
+            (!details.isEmpty || heading.category == .fileSystem || heading.category == .tool) && (heading.title + details.joined()).count <= 8000 &&
+            result.buttons.allSatisfy { canPress($0.1) }
+        let disclosure = heading.category == .command && kinds.count == 2 && kinds.contains("accept") &&
+            result.detailExpanders.count == 1 ? result.detailExpanders.first : nil
         found.append(Card(element: node.element, window: window, thread: thread, title: heading.title,
-                          details: details, buttons: canSubmit ? Dictionary(uniqueKeysWithValues: result.buttons) : [:]))
+                          details: details, buttons: canSubmit ? Dictionary(uniqueKeysWithValues: result.buttons) : [:],
+                          commandDisclosure: disclosure))
         return Content()
     }
 
     static func decision(for label: String) -> String? {
         let text = label.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = text.replacingOccurrences(of: #"(?:\s*(?i:Esc(?:ape)?|Return|Enter)|\s*[↵⏎⎋↩⌅])+$"#,
-                                                   with: "", options: .regularExpression)
-        switch normalized {
-        case "Allow once", "允许一次": return "accept"
-        case "Allow this conversation", "允许此对话", "允许本次对话": return "acceptForSession"
-        case "Deny", "Decline", "拒绝": return "decline"
+        let normalized = text
+            .replacingOccurrences(of: #"^\d{1,2}[.、:]?\s+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"(?:\s*(?i:Esc(?:ape)?|Return|Enter)|\s*(?:[（(][^()（）]{1,16}[）)]|[↵⏎⎋↩⌅]|⌘[a-zA-Z]))+$"#,
+                                  with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch normalized.lowercased() {
+        case "allow", "allow once", "allow this time", "only allow this time", "approve", "approve once",
+             "run", "run command", "yes", "yes, proceed", "yes, allow",
+             "允许", "允许一次", "允许本次", "仅本次允许", "批准", "运行", "运行命令", "执行", "同意", "确认", "允許", "允許一次":
+            return "accept"
+        case "allow this conversation", "allow for this conversation", "allow this session", "allow for session",
+             "always allow", "always allow in this session", "always allow in this conversation",
+             "允许此对话", "允许本次对话", "允许本次会话", "本次会话允许", "在本会话中始终允许", "始终允许", "总是允许", "允許此對話":
+            return "acceptForSession"
+        case "deny", "decline", "reject", "no", "cancel", "don't allow",
+             "拒绝", "拒絕", "不允许", "不允許", "取消":
+            return "decline"
         default: return nil
         }
     }
@@ -557,7 +690,7 @@ final class NativeApprovalBridge {
     private enum ApprovalCategory {
         case fileSystem, command, network, fileChanges, tool, generic
 
-        var canSubmit: Bool { self != .tool && self != .generic }
+        var canSubmit: Bool { self != .generic }
     }
 
     private struct Heading {
@@ -568,10 +701,15 @@ final class NativeApprovalBridge {
 
     private static let fixedHeadings: [String: ApprovalCategory] = [
         "允许 ChatGPT 运行此命令？": .command, "Allow ChatGPT to run this command?": .command,
-        "允许运行此命令？": .command, "Allow this command?": .command,
+        "允许 Codex 运行此命令？": .command, "Allow Codex to run this command?": .command,
+        "允许运行此命令？": .command, "允许运行命令？": .command, "运行命令？": .command,
+        "Allow this command?": .command, "Run this command?": .command, "Approve command?": .command,
         "允许网络访问？": .network, "Allow network access?": .network,
         "是否允许网络访问？": .network, "Allow ChatGPT to connect to the internet?": .network,
-        "允许 ChatGPT 修改文件？": .fileChanges, "Allow ChatGPT to edit these files?": .fileChanges
+        "Allow Codex to connect to the internet?": .network,
+        "允许 ChatGPT 修改文件？": .fileChanges, "Allow ChatGPT to edit these files?": .fileChanges,
+        "允许 Codex 修改文件？": .fileChanges, "Allow Codex to edit these files?": .fileChanges,
+        "允许修改文件？": .fileChanges, "Allow file changes?": .fileChanges
     ]
 
     private static let fileSystemHeadings = [
@@ -580,18 +718,18 @@ final class NativeApprovalBridge {
     ].compactMap { try? NSRegularExpression(pattern: $0) }
 
     private static let networkHeadings = [
-        #"^允许\s*ChatGPT\s*连接到?\s*[^\n？?]{1,220}?\s*(?:吗)?\s*[？?]$"#,
-        #"^Allow ChatGPT to connect to [^\n?]{1,220}\?$"#
+        #"^允许\s*(?:ChatGPT|Codex)\s*连接到?\s*[^\n？?]{1,220}?\s*(?:吗)?\s*[？?]$"#,
+        #"(?i)^Allow\s+(?:ChatGPT|Codex)\s+to\s+connect\s+to\s+[^\n?]{1,220}\?$"#
     ].compactMap { try? NSRegularExpression(pattern: $0) }
 
     private static let fileHeadings = [
-        #"^允许\s*ChatGPT\s*(?:编辑|修改)(?:下列|以下|这些)文件\s*(?:吗)?\s*[？?]$"#,
-        #"^Allow ChatGPT to edit the following files?\?$"#
+        #"^允许\s*(?:ChatGPT|Codex)\s*(?:编辑|修改)(?:下列|以下|这些)文件\s*(?:吗)?\s*[？?]$"#,
+        #"(?i)^Allow\s+(?:ChatGPT|Codex)\s+to\s+edit\s+the\s+following\s+files?\?$"#
     ].compactMap { try? NSRegularExpression(pattern: $0) }
 
     private static let toolHeadings = [
-        #"^允许\s*ChatGPT\s*使用\s*[^\n？?]{1,200}?\s*(?:吗)?\s*[？?]$"#,
-        #"^Allow ChatGPT to use [^\n?]{1,200}\?$"#
+        #"^允许\s*(?:ChatGPT|Codex)\s*使用\s*[^\n？?]{1,200}?\s*(?:吗)?\s*[？?]$"#,
+        #"(?i)^Allow\s+(?:ChatGPT|Codex)\s+to\s+use\s+[^\n?]{1,200}\?$"#
     ].compactMap { try? NSRegularExpression(pattern: $0) }
 
     private static func matches(_ label: String, patterns: [NSRegularExpression]) -> Bool {
@@ -625,7 +763,8 @@ final class NativeApprovalBridge {
         var headings: [Heading] = []
         for start in text.indices {
             let startText = text[start].trimmingCharacters(in: .whitespacesAndNewlines)
-            guard startText.hasPrefix("允许") || startText.hasPrefix("是否允许") || startText.hasPrefix("Allow") else { continue }
+            guard startText.hasPrefix("允许") || startText.hasPrefix("是否允许") || startText.hasPrefix("运行命令") ||
+                    startText.hasPrefix("Allow") || startText.hasPrefix("Run ") || startText.hasPrefix("Approve ") else { continue }
             var candidate = ""
             // Inline resource links, separators and trailing text are separate
             // accessibility nodes. Assemble the whole question before classifying it.

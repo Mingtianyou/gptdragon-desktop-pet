@@ -78,6 +78,7 @@ struct FinishedTaskReminder: Codable, Equatable {
     let title: String
     let finishedAt: Date
     var files: [URL] = []
+    var agent: String? = nil
 }
 
 final class TaskReminderInbox {

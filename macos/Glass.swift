@@ -58,7 +58,7 @@ final class GlassCommandButton: NSButton {
         wash.wantsLayer = true
         wash.layer?.cornerRadius = 7
         wash.layer?.cornerCurve = .continuous
-        wash.isHidden = true
+        wash.alphaValue = 0
         addSubview(wash)
         icon.contentTintColor = .labelColor
         icon.imageScaling = .scaleProportionallyDown
@@ -127,7 +127,15 @@ final class GlassCommandButton: NSButton {
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateHighlight() }
     private func updateHighlight() {
         wash.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.105).cgColor
-        wash.isHidden = !isEnabled || (!hovered && !keyboardSelected)
+        let active = isEnabled && (hovered || keyboardSelected)
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            wash.alphaValue = active ? 1 : 0
+        } else {
+            NSAnimationContext.runAnimationGroup {
+                $0.duration = 0.12
+                wash.animator().alphaValue = active ? 1 : 0
+            }
+        }
     }
 }
 
@@ -196,6 +204,7 @@ final class TabbedGlassPanel: NSView {
         let detail: String?
         let enabled: Bool
         let control: Control
+        var preview: (() -> Void)?
 
         init(title: String, symbol: String, detail: String? = nil, opensPage: Bool = false,
              accessory: String? = nil, enabled: Bool = true, perform: @escaping () -> Void) {
@@ -206,11 +215,12 @@ final class TabbedGlassPanel: NSView {
             control = .command(accessory: opensPage ? "chevron.right" : accessory, perform: perform)
         }
 
-        init(title: String, symbol: String, isOn: Bool, detail: String? = nil, change: @escaping (Bool) -> Void) {
+        init(title: String, symbol: String, isOn: Bool, detail: String? = nil, preview: (() -> Void)? = nil, change: @escaping (Bool) -> Void) {
             self.title = title
             self.symbol = symbol
             self.detail = detail
             enabled = true
+            self.preview = preview
             control = .toggle(isOn: isOn, change: change)
         }
     }
@@ -226,6 +236,7 @@ final class TabbedGlassPanel: NSView {
         private let label = GlassCommandButton(label: "", image: nil)
         private let toggle = FirstClickSwitch()
         private var change: ((Bool) -> Void)?
+        private var preview: (() -> Void)?
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -242,8 +253,10 @@ final class TabbedGlassPanel: NSView {
 
         func configure(_ row: Row, isOn: Bool, change: @escaping (Bool) -> Void) {
             self.change = change
+            preview = row.preview
             label.configure(label: row.title, image: GlassMetrics.symbol(row.symbol), detail: row.detail)
-            label.setAccessibilityElement(false)
+            label.setAccessibilityElement(preview != nil)
+            label.toolTip = preview != nil ? "点击预览，右侧开关控制自动播放" : nil
             toggle.setAccessibilityLabel(row.title)
             toggle.toolTip = row.detail
             let state: NSControl.StateValue = isOn ? .on : .off
@@ -259,6 +272,7 @@ final class TabbedGlassPanel: NSView {
         }
 
         @objc private func toggleFromLabel() {
+            if let preview { preview(); return }
             let next = toggle.state != .on
             toggle.animator().state = next ? .on : .off
             change?(next)
@@ -388,6 +402,68 @@ final class TabbedGlassPanel: NSView {
     }
 }
 
+enum AppAppearanceMode: String, CaseIterable {
+    case system
+    case light
+    case dark
+
+    private static let key = "appAppearanceMode"
+
+    var label: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色（白天）"
+        case .dark: return "深色（夜晚）"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max"
+        case .dark: return "moon.stars"
+        }
+    }
+
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system: return nil
+        case .light: return NSAppearance(named: .aqua)
+        case .dark: return NSAppearance(named: .darkAqua)
+        }
+    }
+
+    static var current: AppAppearanceMode {
+        get {
+            guard let raw = UserDefaults.standard.string(forKey: key),
+                  let mode = AppAppearanceMode(rawValue: raw) else { return .system }
+            return mode
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: key)
+            newValue.apply()
+        }
+    }
+
+    static var isDark: Bool {
+        switch current {
+        case .light: return false
+        case .dark: return true
+        case .system:
+            let app = NSApp?.effectiveAppearance ?? NSAppearance.currentDrawing()
+            return app.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        }
+    }
+
+    func apply() {
+        let target = nsAppearance
+        NSApp.appearance = target
+        for window in NSApp.windows {
+            window.appearance = target
+        }
+    }
+}
+
 enum GlassTransparency {
     private static let key = "glassTransparency"
 
@@ -421,11 +497,20 @@ private final class TintedGlassView: NSGlassEffectView {
     }
 
     func updateTint() {
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let base = style == .clear && tintStrength > 0
-            ? 1 - (1 - (dark ? 0.24 : 0.27) * tintStrength) * transparencyScale : 0
-        let opacity = GlassTransparency.washOpacity(base: max(base, contrastFloor), value: transparency)
-        tintColor = opacity > 0 ? NSColor(white: dark ? 0.12 : 0.96, alpha: opacity) : nil
+        let dark = AppAppearanceMode.isDark
+        if style == .clear {
+            let clearBase = min(contrastFloor, 0.08)
+            let opacity = GlassTransparency.washOpacity(base: clearBase, value: transparency)
+            tintColor = opacity > 0.004 ? NSColor(white: dark ? 0.10 : 0.98, alpha: opacity) : nil
+            layer?.borderWidth = 0.5
+            layer?.borderColor = NSColor(white: dark ? 1.0 : 0.0, alpha: dark ? 0.16 : 0.11).cgColor
+        } else {
+            let themedBase: CGFloat = dark ? max(0.54, contrastFloor + 0.46) : max(0.50, contrastFloor + 0.44)
+            let opacity = GlassTransparency.washOpacity(base: themedBase, value: transparency)
+            tintColor = NSColor(white: dark ? 0.11 : 0.98, alpha: opacity)
+            layer?.borderWidth = 0.5
+            layer?.borderColor = NSColor(white: dark ? 1.0 : 0.0, alpha: dark ? 0.22 : 0.16).cgColor
+        }
     }
 }
 
@@ -440,9 +525,29 @@ private final class TintedBlurView: NSVisualEffectView {
     }
 
     func updateTint() {
-        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        tint.layer?.backgroundColor = NSColor(white: dark ? 0.12 : 0.96,
-            alpha: GlassTransparency.washOpacity(base: contrastFloor, value: transparency)).cgColor
+        let dark = AppAppearanceMode.isDark
+        let isClear = material == .hudWindow
+        if isClear {
+            let clearBase = min(contrastFloor, 0.08)
+            let opacity = GlassTransparency.washOpacity(base: clearBase, value: transparency)
+            tint.layer?.backgroundColor = NSColor(white: dark ? 0.10 : 0.98, alpha: opacity).cgColor
+            layer?.borderWidth = 0.5
+            layer?.borderColor = NSColor(white: dark ? 1.0 : 0.0, alpha: dark ? 0.16 : 0.11).cgColor
+        } else {
+            let themedBase: CGFloat = dark ? max(0.54, contrastFloor + 0.46) : max(0.50, contrastFloor + 0.44)
+            let opacity = GlassTransparency.washOpacity(base: themedBase, value: transparency)
+            tint.layer?.backgroundColor = NSColor(white: dark ? 0.11 : 0.98, alpha: opacity).cgColor
+            layer?.borderWidth = 0.5
+            layer?.borderColor = NSColor(white: dark ? 1.0 : 0.0, alpha: dark ? 0.22 : 0.16).cgColor
+        }
+    }
+}
+
+func refreshGlassAppearance(_ view: NSView) {
+    if #available(macOS 26.0, *), let glass = view as? TintedGlassView {
+        glass.updateTint()
+    } else if let blur = view as? TintedBlurView {
+        blur.updateTint()
     }
 }
 
@@ -458,7 +563,7 @@ func setGlassTransparency(_ view: NSView, value: Double) {
 
 func makeCommandGlass(content: NSView, clear: Bool) -> NSView {
     makeGlass(content: content, radius: 16, clear: clear, textSurface: true, tintStrength: 0,
-              interactiveEffect: false, contrastFloor: 0.26)
+              interactiveEffect: false, contrastFloor: 0.07)
 }
 
 func makeGlass(content: NSView, radius: CGFloat, clear: Bool, textSurface: Bool = false,
@@ -505,6 +610,7 @@ func makeGlass(content: NSView, radius: CGFloat, clear: Bool, textSurface: Bool 
 final class FloatingGlassPanel: NSPanel {
     var onCancel: (() -> Void)?
     var onDraftSubmit: (() -> Void)?
+    var onMusicQueuePress: ((NSPoint) -> Bool)?
     var onPreviewKey: ((NSEvent) -> Bool)?
     var filePanelMotion: AnchoredFilePanelMotion?
     var keyAllowed = true
@@ -518,6 +624,9 @@ final class FloatingGlassPanel: NSPanel {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        // Consume only the queue toggle before a glass/scroll subview starts
+        // mouse tracking. Do not dispatch a second button action on release.
+        if event.type == .leftMouseDown, onMusicQueuePress?(event.locationInWindow) == true { return }
         if event.type == .keyDown {
             if event.keyCode == 53, (firstResponder as? NSTextView)?.hasMarkedText() != true {
                 cancelOperation(nil)
@@ -572,5 +681,6 @@ func setGlassStyle(_ view: NSView, clear: Bool) {
         (glass as? TintedGlassView)?.updateTint()
     } else if let blur = view as? NSVisualEffectView {
         blur.material = clear ? .hudWindow : .popover
+        (blur as? TintedBlurView)?.updateTint()
     }
 }

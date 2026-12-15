@@ -5,6 +5,7 @@ final class PermissionHookBridge {
     private var process: Process?
     private var input: FileHandle?
     private var buffer = Data()
+    private var failedSubmissions = Set<String>()
     private(set) var ready = false
     private(set) var reviews: [LiveReview] = []
     private(set) var status = "等待 Hook 审批"
@@ -42,8 +43,10 @@ final class PermissionHookBridge {
         }
     }
 
+    func requiresHandoff(_ review: LiveReview) -> Bool { failedSubmissions.contains(review.key) }
+
     func submit(_ review: LiveReview, decision: String) {
-        guard reviews.contains(where: { $0.key == review.key }) else { return }
+        guard reviews.contains(where: { $0.key == review.key }), !requiresHandoff(review) else { return }
         let value: String
         switch decision {
         case "accept": value = "allow"
@@ -54,11 +57,12 @@ final class PermissionHookBridge {
         guard let input, let data = try? JSONSerialization.data(withJSONObject: [
             "id": review.requestKey, "decision": value
         ]) else { return }
-        reviews.removeAll { $0.key == review.key }
         do {
             try input.write(contentsOf: data + Data([10]))
+            reviews.removeAll { $0.key == review.key }
             status = value == "defer" ? "已交回 Codex" : "正在返回选择"
         } catch {
+            failedSubmissions.insert(review.key)
             status = "未获确认 · 请在 Codex 查看"
         }
         onChange?()
@@ -71,6 +75,7 @@ final class PermissionHookBridge {
             ready = false
             buffer.removeAll()
             reviews.removeAll()
+            failedSubmissions.removeAll()
             onChange?()
             return
         }
@@ -97,8 +102,13 @@ final class PermissionHookBridge {
                 status = "等待审批"
                 onChange?()
             case "closed":
+                let id = event["id"] as? String
                 let before = reviews.count
-                reviews.removeAll { $0.requestKey == event["id"] as? String }
+                reviews.removeAll {
+                    guard $0.requestKey == id else { return false }
+                    failedSubmissions.remove($0.key)
+                    return true
+                }
                 if before != reviews.count { onChange?() }
             case "sent":
                 status = "已交给 Codex Hook"

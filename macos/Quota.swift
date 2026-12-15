@@ -51,6 +51,10 @@ struct QuotaWindow: Codable {
         }
         return "\(minutes) 分钟后重置"
     }
+
+    func awaitsResetReading(at now: Date) -> Bool {
+        unlimited != true && (reset.map { $0 <= now } ?? false)
+    }
 }
 
 struct QuotaSnapshot: Codable {
@@ -287,10 +291,10 @@ final class QuotaStore {
         reader.start()
     }
 
-    func refreshIfStale() {
+    func refreshIfStale(age: TimeInterval = 30) {
         let now = Date()
         guard [snapshot?.observedAt, lastRefreshStarted].compactMap({ $0 })
-            .allSatisfy({ now.timeIntervalSince($0) >= 60 }) else { return }
+            .allSatisfy({ now.timeIntervalSince($0) >= age }) else { return }
         refresh()
     }
 
@@ -301,10 +305,19 @@ final class QuotaStore {
     }
 
     private func store(_ value: QuotaSnapshot) {
-        snapshot = value
+        // A late cached reply can still carry the already expired window.
+        // Preserve a newer verified period when the other source lags behind.
+        let windows = value.windows.map { window in
+            if window.awaitsResetReading(at: value.observedAt), let oldReset = window.reset,
+               let confirmed = snapshot?.windows.first(where: { $0.minutes == window.minutes }),
+               let next = confirmed.reset, next > oldReset, next > value.observedAt { return confirmed }
+            return window
+        }
+        let merged = QuotaSnapshot(windows: windows, observedAt: value.observedAt)
+        snapshot = merged
         isRestoredSnapshot = false
         failed = false
-        if let data = try? JSONEncoder().encode(value) { defaults?.set(data, forKey: cacheKey) }
+        if let data = try? JSONEncoder().encode(merged) { defaults?.set(data, forKey: cacheKey) }
     }
 
     private func received(_ result: Result<[QuotaWindow], Error>) {
@@ -313,7 +326,7 @@ final class QuotaStore {
         case .success(let windows):
             let value = QuotaSnapshot(windows: windows, observedAt: Date())
             store(value)
-            latest = value
+            latest = snapshot
         case .failure:
             failed = true
             latest = nil
@@ -339,6 +352,9 @@ final class QuotaButton: NSButton {
             let label: String
             let remaining: Int?
             let reset: String?
+            var pendingReset = false
+
+            var valueLabel: String { pendingReset ? "待刷新" : (remaining.map { "\($0)%" } ?? "不限") }
         }
 
         struct Section: Equatable {
@@ -394,6 +410,12 @@ final class QuotaButton: NSButton {
     private var emptyQuotaNote: String?
     private var balanceHover: (snapshot: DeepSeekBalance?, note: String) = (nil, "")
     private(set) var hoverText = "额度暂不可用，点击重试"
+    var clearPanel = true {
+        didSet {
+            if let view = hoverHint?.contentView { setGlassStyle(view, clear: clearPanel) }
+        }
+    }
+    var hoverGlassSurface: NSView? { hoverHint?.contentView }
     var noticeAccent: (period: String, color: NSColor)? {
         didSet { needsDisplay = true }
     }
@@ -406,6 +428,7 @@ final class QuotaButton: NSButton {
         super.init(frame: frame)
         isBordered = false
         title = ""
+        wantsLayer = true
         setAccessibilityLabel("Codex 剩余额度")
     }
 
@@ -490,8 +513,8 @@ final class QuotaButton: NSButton {
             hint.level = host.level
             hint.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
             let body = NSView(frame: NSRect(origin: .zero, size: size))
-            hint.contentView = makeGlass(content: body, radius: 12, clear: false, textSurface: true,
-                                         interactiveEffect: false, contrastFloor: 0.16)
+            hint.contentView = makeGlass(content: body, radius: 12, clear: clearPanel, textSurface: true,
+                                         tintStrength: 0, interactiveEffect: false, contrastFloor: 0.07)
             hint.alphaValue = 0
             hoverHint = hint
             hoverBody = body
@@ -561,8 +584,7 @@ final class QuotaButton: NSButton {
         if !indicators.isEmpty { return indicators }
         if let codexHover {
             let periods = [codexHover.five, codexHover.week].compactMap { $0 }.map { window in
-                Indicator.Period(label: window.label, remaining: window.unlimited == true ? nil : window.remaining,
-                                 reset: window.resetCountdown(at: now))
+                Self.codexPeriod(window, at: now)
             }
             return [.init(provider: .codex, periods: periods, note: codexHover.note)]
         }
@@ -572,7 +594,8 @@ final class QuotaButton: NSButton {
                 if !keys.contains(window.group) { keys.append(window.group) }
             }
             let sections = groups.map { group in
-                Indicator.Section(title: group, periods: windows.filter { $0.group == group }.map { window in
+                let periods = windows.filter { $0.group == group }
+                return Indicator.Section(title: group, periods: Self.assistantPeriodOrder(periods, for: assistantProvider).map { window in
                     Indicator.Period(label: window.title, remaining: window.unlimited ? nil : window.remaining,
                                      reset: Self.assistantReset(window, at: now))
                 })
@@ -583,33 +606,47 @@ final class QuotaButton: NSButton {
     }
 
     private func quotaHint(_ items: [Indicator], maxWidth: CGFloat) -> NSView {
-        let gap: CGFloat = 12
+        let comparison = items.count > 1
+        let gap: CGFloat = comparison ? 14 : 12
         let count = CGFloat(items.count)
-        let width = min(items.count == 1 ? 124 : 115, (maxWidth - gap * (count - 1)) / count)
+        let columnWidth: CGFloat = items.count == 1 ? 124 : (comparison ? 118 : 115)
+        let width = min(columnWidth, (maxWidth - gap * (count - 1)) / count)
+        let headerHeight: CGFloat = comparison ? 28 : 24
+        let rowHeight: CGFloat = comparison ? 33 : 31
         let trackHeight: CGFloat = 3
         let notes = items.map { Self.wrappedNote($0.note, width: width) }
         let heights = zip(items, notes).map { item, note in
             let rows = item.periods.count + item.sections.reduce(0) { $0 + $1.periods.count }
             let groups = item.sections.filter { $0.title?.isEmpty == false }.count
-            return CGFloat(rows * 31 + groups * 16) + (note.map { ceil($0.fittingSize.height) + 3 } ?? 0)
+            return CGFloat(rows) * rowHeight + CGFloat(groups * 16) + (note.map { ceil($0.fittingSize.height) + 3 } ?? 0)
         }
-        let height = 24 + (heights.max() ?? 0)
+        let height = headerHeight + (heights.max() ?? 0)
         let content = NSView(frame: NSRect(x: 0, y: 0, width: width * count + gap * (count - 1), height: height))
 
         for (index, indicator) in items.enumerated() {
             let x = CGFloat(index) * (width + gap)
+            if comparison && index > 0 {
+                let separator = NSBox(frame: NSRect(x: floor(x - gap / 2), y: 4, width: 1, height: height - 8))
+                separator.boxType = .custom
+                separator.borderWidth = 0
+                separator.fillColor = .separatorColor.withAlphaComponent(0.32)
+                content.addSubview(separator)
+            }
             Self.addHintHeader(indicator.provider.shortTitle, icon: indicator.icon, color: indicator.color,
                                x: x, width: width, to: content)
-            var y = height - 34
+            var y = height - headerHeight - 10
             func addPeriod(_ period: Indicator.Period) {
-                Self.place(Self.hintLabel(period.label), x: x, y: y, width: width - 34, in: content)
-                let value = Self.hintLabel(period.remaining.map { "\($0)%" } ?? "不限")
-                Self.place(value, x: x + width - 34, y: y, width: 34, alignment: .right, in: content)
+                let valueWidth: CGFloat = comparison || period.pendingReset ? 44 : 34
+                Self.place(Self.hintLabel(period.label, secondary: comparison), x: x, y: y, width: width - valueWidth, in: content)
+                let value = Self.hintLabel(period.valueLabel, secondary: period.pendingReset)
+                if comparison { value.font = .monospacedDigitSystemFont(ofSize: 12, weight: .semibold) }
+                Self.place(value, x: x + width - valueWidth, y: y, width: valueWidth, alignment: .right, in: content)
                 if let remaining = period.remaining {
                     let track = NSView(frame: NSRect(x: x, y: y - 5, width: width, height: trackHeight))
                     track.wantsLayer = true
                     track.layer?.cornerRadius = trackHeight / 2
-                    track.layer?.backgroundColor = indicator.color.withAlphaComponent(0.22).cgColor
+                    track.layer?.backgroundColor = (comparison ? NSColor.labelColor.withAlphaComponent(0.12)
+                                                    : indicator.color.withAlphaComponent(0.22)).cgColor
                     if remaining > 0 {
                         let fill = CALayer()
                         fill.frame = CGRect(x: 0, y: 0, width: width * CGFloat(remaining) / 100, height: trackHeight)
@@ -621,11 +658,14 @@ final class QuotaButton: NSButton {
                     content.addSubview(track)
                 }
                 if let countdown = period.reset {
-                    let label = Self.hintLabel(countdown, secondary: true)
+                    let prefix = "重置时间："
+                    let caption = comparison && countdown.hasPrefix(prefix)
+                        ? String(countdown.dropFirst(prefix.count)) + " 重置" : countdown
+                    let label = Self.hintLabel(caption, secondary: true)
                     label.font = .systemFont(ofSize: 9)
                     Self.place(label, x: x, y: y - 19, width: width, in: content)
                 }
-                y -= 31
+                y -= rowHeight
             }
 
             for period in indicator.periods { addPeriod(period) }
@@ -716,11 +756,13 @@ final class QuotaButton: NSButton {
 
     func updateMultiple(_ next: [Indicator]) {
         guard indicators != next else { return }
+        if indicators.map(\.provider) != next.map(\.provider) { animateCombinedIcon() }
         indicators = next
         deepSeekMode = false
         hoverText = next.map { indicator in
             let values = indicator.periods.map { period in
-                period.label + " " + (period.remaining.map { "\($0)%" } ?? "不限")
+                period.label + " " + period.valueLabel
+                    + (period.reset.map { " · " + $0 } ?? "")
             }
             return ([indicator.provider.shortTitle] + values + [indicator.note].compactMap { $0 }).joined(separator: " · ")
         }.joined(separator: "\n")
@@ -759,15 +801,23 @@ final class QuotaButton: NSButton {
         hoverHint = nil
     }
 
+    static func codexPeriod(_ window: QuotaWindow, at now: Date) -> Indicator.Period {
+        let pending = window.awaitsResetReading(at: now)
+        return .init(label: window.label, remaining: pending || window.unlimited == true ? nil : window.remaining,
+                     reset: window.resetCountdown(at: now), pendingReset: pending)
+    }
+
     func update(snapshot: QuotaSnapshot?, refreshing: Bool, failed: Bool, restored: Bool) {
+        if !indicators.isEmpty { animateCombinedIcon() }
         indicators = []
         assistantHover = nil
         assistantProvider = nil
         deepSeekMode = false
         let fiveHour = snapshot?.windows.first { $0.minutes == 300 }
         let weekly = snapshot?.windows.first { $0.minutes == 10080 }
-        primary = fiveHour?.unlimited == true ? nil : fiveHour?.remaining
-        secondary = weekly?.unlimited == true ? nil : weekly?.remaining
+        let now = Date()
+        primary = fiveHour.flatMap { Self.codexPeriod($0, at: now).remaining }
+        secondary = weekly.flatMap { Self.codexPeriod($0, at: now).remaining }
         let displayed = [fiveHour, weekly].compactMap { $0 }
         if let snapshot, !displayed.isEmpty {
             let time = DateFormatter.localizedString(from: snapshot.observedAt, dateStyle: .short, timeStyle: .short)
@@ -775,10 +825,9 @@ final class QuotaButton: NSButton {
             let footnote = note.isEmpty ? nil : note + "更新于 \(time)"
             codexHover = (fiveHour, weekly, footnote)
             emptyQuotaNote = nil
-            let now = Date()
             hoverText = displayed.map { window in
-                window.unlimited == true ? window.label + "不限" :
-                    "\(window.label)剩余：\(window.remaining)%" + (window.resetCountdown(at: now).map { "，" + $0 } ?? "")
+                let period = Self.codexPeriod(window, at: now)
+                return window.label + " " + period.valueLabel + (period.reset.map { "，" + $0 } ?? "")
             }.joined(separator: "\n")
             if let footnote { hoverText += "\n" + footnote }
         } else {
@@ -793,6 +842,7 @@ final class QuotaButton: NSButton {
 
     func updateDeepSeek(snapshot: DeepSeekBalance?, refreshing: Bool, error: String?, restored: Bool,
                         needsAuthorization: Bool = false) {
+        if !indicators.isEmpty { animateCombinedIcon() }
         indicators = []
         assistantHover = nil
         assistantProvider = nil
@@ -829,19 +879,25 @@ final class QuotaButton: NSButton {
         return entry.resetLabel
     }
 
+    static func assistantPeriodOrder(_ periods: [AssistantQuota.Window], for provider: QuotaProvider) -> [AssistantQuota.Window] {
+        guard provider == .antigravity else { return periods }
+        return periods.sorted { $0.minutes == 300 && $1.minutes != 300 }
+    }
+
     func updateAssistant(provider: QuotaProvider, quota: AssistantQuota?, loading: Bool, status: String?) {
+        if !indicators.isEmpty { animateCombinedIcon() }
         indicators = []
         deepSeekMode = false
         assistantProvider = provider
         codexHover = nil
-        let focused = quota?.featured ?? []
+        let focused = Self.assistantPeriodOrder(quota?.featured ?? [], for: provider)
         let limited = focused.filter { !$0.unlimited }
         primary = limited.first { $0.minutes == 300 }?.remaining
             ?? limited.first { $0.minutes == nil }?.remaining
         secondary = limited.first { $0.minutes == 10_080 }?.remaining
         if let quota {
             let time = quota.observed.formatted(date: .omitted, time: .shortened)
-            let note = loading ? "正在刷新 · 上次读取 \(time)" : status.map { _ in "上次读取 \(time)" }
+            let note = loading ? "正在刷新 · 上次读取 \(time)" : status.map { "上次读取 \(time) · " + $0 }
             assistantHover = (quota, note)
             emptyQuotaNote = nil
             hoverText = provider.title + "\n" + focused.map { entry in
@@ -859,35 +915,49 @@ final class QuotaButton: NSButton {
         needsDisplay = true
     }
 
+    private func animateCombinedIcon() {
+        guard window?.isVisible == true, !isHiddenOrHasHiddenAncestor,
+              !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        let fade = CATransition()
+        fade.type = .fade
+        fade.duration = 0.16
+        fade.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        layer?.add(fade, forKey: "combinedQuota")
+    }
+
+    private func drawCombinedIcon(at center: NSPoint) {
+        let radius: CGFloat = 9
+        let sector = 360 / CGFloat(indicators.count)
+        let gap: CGFloat = 23
+        let sweep = sector - gap
+        func stroke(from start: CGFloat, sweep: CGFloat, color: NSColor) {
+            let path = NSBezierPath()
+            path.appendArc(withCenter: center, radius: radius, startAngle: start, endAngle: start - sweep, clockwise: true)
+            path.lineWidth = 2
+            path.lineCapStyle = .round
+            color.setStroke()
+            path.stroke()
+        }
+        for (index, item) in indicators.enumerated() {
+            let start = 90 - CGFloat(index) * sector - gap / 2
+            let track = NSColor.labelColor.withAlphaComponent(0.15).blended(withFraction: 0.26,
+                of: item.color.withAlphaComponent(0.48)) ?? item.color.withAlphaComponent(0.26)
+            stroke(from: start, sweep: sweep, color: track)
+            if let remaining = item.remaining, remaining > 0 {
+                stroke(from: start, sweep: sweep * CGFloat(min(remaining, 100)) / 100, color: item.color)
+            } else if item.periods.contains(where: { $0.remaining == nil }) {
+                let angle = (start - sweep / 2) * .pi / 180
+                let point = NSPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle))
+                item.color.setFill()
+                NSBezierPath(ovalIn: NSRect(x: point.x - 1, y: point.y - 1, width: 2, height: 2)).fill()
+            }
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         let center = NSPoint(x: bounds.midX, y: bounds.midY)
         if !indicators.isEmpty {
-            let centers: [NSPoint]
-            if indicators.count == 2 {
-                centers = [NSPoint(x: center.x - 6, y: center.y), NSPoint(x: center.x + 6, y: center.y)]
-            } else {
-                centers = [NSPoint(x: center.x - 5, y: center.y + 5), NSPoint(x: center.x + 5, y: center.y + 5),
-                           NSPoint(x: center.x, y: center.y - 5)]
-            }
-            for (item, point) in zip(indicators, centers) {
-                let radius: CGFloat = 3.5
-                let track = NSBezierPath(ovalIn: NSRect(x: point.x - radius, y: point.y - radius, width: radius * 2, height: radius * 2))
-                track.lineWidth = 1.25
-                item.color.withAlphaComponent(0.3).setStroke()
-                track.stroke()
-                if let remaining = item.remaining, remaining > 0 {
-                    let arc = NSBezierPath()
-                    arc.appendArc(withCenter: point, radius: radius, startAngle: 90,
-                                  endAngle: 90 - 3.6 * CGFloat(remaining), clockwise: true)
-                    arc.lineWidth = 1.25
-                    arc.lineCapStyle = .round
-                    item.color.setStroke()
-                    arc.stroke()
-                } else if item.periods.contains(where: { $0.remaining == nil }) {
-                    item.color.withAlphaComponent(0.85).setFill()
-                    NSBezierPath(ovalIn: NSRect(x: point.x - 1, y: point.y - 1, width: 2, height: 2)).fill()
-                }
-            }
+            drawCombinedIcon(at: center)
             return
         }
         if deepSeekMode {
@@ -928,7 +998,7 @@ final class QuotaButton: NSButton {
         }
         if let primary { ring(radius: 10, remaining: primary, period: "5 小时") }
         if let secondary { ring(radius: primary == nil ? 10 : 6.5, remaining: secondary, period: "每周") }
-        if codexHover == nil { ring(radius: 10, remaining: nil, period: "额度") }
+        if primary == nil && secondary == nil { ring(radius: 10, remaining: nil, period: "额度") }
         let diamond = NSBezierPath()
         diamond.move(to: NSPoint(x: center.x, y: center.y + 2.3))
         diamond.line(to: NSPoint(x: center.x + 2.3, y: center.y))

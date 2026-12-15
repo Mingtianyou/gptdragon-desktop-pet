@@ -19,6 +19,7 @@ final class DSHNativeReadings {
     private struct TurnState {
         var active = false
         var completed = false
+        var completedAt: Date?
         var name = ""
         var phase = CompanionTask.State.thinking
         var approvals = Set<String>()
@@ -50,12 +51,18 @@ final class DSHNativeReadings {
             case "turn/start":
                 active = true
                 completed = false
+                completedAt = nil
                 phase = .thinking
                 approvals.removeAll()
                 questions.removeAll()
-            case "turn/end", "session/end-seed":
-                let reason = data["reason"] as? String ?? data["stopReason"] as? String ?? data["status"] as? String
-                completed = type == "turn/end" && active && DSHNativeReadings.isSuccessfulEnd(reason)
+            case "turn/end":
+                guard active else { break }
+                completed = DSHNativeReadings.isSuccessfulEnd(DSHNativeReadings.endReason(data))
+                completedAt = completed ? DSHNativeReadings.endDate(row) : nil
+                active = false
+                approvals.removeAll()
+                questions.removeAll()
+            case "session/end-seed":
                 active = false
                 approvals.removeAll()
                 questions.removeAll()
@@ -88,7 +95,23 @@ final class DSHNativeReadings {
 
     static func isSuccessfulEnd(_ reason: String?) -> Bool {
         guard let reason else { return true }
-        return ["completed", "normal", "stop", "model_stop", "end_turn", "finished", "done", "success"].contains(reason.lowercased())
+        return ["completed", "normal", "stop", "model_stop", "end_turn", "finished", "done", "success"]
+            .contains(reason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    static func endReason(_ fields: [String: Any]) -> String? {
+        for name in ["reason", "stopReason", "status"] {
+            guard let raw = fields[name], !(raw is NSNull) else { continue }
+            if let text = raw as? String { return text }
+            if let detail = raw as? [String: Any], let kind = detail["kind"] as? String { return kind }
+            return "unknown"
+        }
+        return nil
+    }
+
+    static func endDate(_ fields: [String: Any]) -> Date? {
+        guard let value = fields["time"] as? Double, value >= 1_000_000_000, value.isFinite else { return nil }
+        return Date(timeIntervalSince1970: value > 100_000_000_000 ? value / 1000 : value)
     }
 
     private struct Record {
@@ -153,7 +176,8 @@ final class DSHNativeReadings {
             guard let current = records[url], current.state.active || (includeCompletions && current.state.completed) else { continue }
             let name = current.state.name.isEmpty ? "DeepSeek Harness 任务" : current.state.name
             tasks.append(CompanionTask(agent: .dsh, key: url.deletingLastPathComponent().lastPathComponent,
-                                       title: name, state: current.state.completed ? .completed : current.state.status, application: application))
+                                       title: name, state: current.state.completed ? .completed : current.state.status,
+                                       application: application, completedAt: current.state.completedAt))
         }
         return tasks
     }
