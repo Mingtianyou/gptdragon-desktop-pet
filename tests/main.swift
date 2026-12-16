@@ -43,10 +43,14 @@ precondition(ReleaseVersion("1.02.0") == nil && ReleaseVersion("1.0.0.0") == nil
 let zip = directory.appendingPathComponent(fileName)
 try bytes.write(to:zip)
 try release.verify(zip)
+precondition(release.hasDownloadedPackage(at: zip))
 try Data(repeating:0,count:bytes.count).write(to:zip)
 reject { try release.verify(zip) }
 try bytes.dropLast().write(to:zip)
 reject { try release.verify(zip) }
+precondition(!release.hasDownloadedPackage(at: zip))
+try FileManager.default.removeItem(at: zip)
+precondition(!release.hasDownloadedPackage(at: zip))
 precondition(!DownloadRelease.permits(URL(string:"http://github.com")))
 precondition(!DownloadRelease.permits(URL(string:"https://github.com:444/")))
 precondition(DownloadRelease.permits(URL(string:"https://api.github.com/")))

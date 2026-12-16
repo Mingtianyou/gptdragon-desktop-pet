@@ -744,6 +744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSh
             self?.updateButton.setAccessibilityLabel(message)
             self?.showShelfFeedback(message)
         }
+        ChatHistoryStore.pruneAll()
         updater.start()
         configureCursorTimer()
         checkStatus()
@@ -2029,13 +2030,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSh
         let name = chatCharacterDisplayName
         let origin = PetPlacement.headFrame(size: NSSize(width: 356, height: 352), pet: petHeadRect, visible: petScreen?.visibleFrame ?? window.frame).origin
         let panel = ChatHistoryPanel(at: origin, clear: clearPanel, characterID: id, characterName: name)
+        panel.onWillClear = { [weak self] in
+            guard let self else { return }
+            self.chatController?.clearHistory()
+            self.clearLocalConversation()
+        }
         panel.onChanged = { [weak self] in
             guard let self else { return }
             self.chatController?.syncFromHistory()
             let remaining = ChatHistoryStore.load(for: self.pet.character.rawValue)
             if remaining.isEmpty {
-                self.lastChatReply = nil
-                self.dismissChatBubble()
+                self.clearLocalConversation()
             } else {
                 self.lastChatReply = remaining.last(where: { $0.role == "assistant" })?.content
             }
@@ -4030,6 +4035,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSSh
     @objc private func handlePowerWake(_ notification: Notification) {
         switch notification.name {
         case NSWorkspace.didWakeNotification:
+            ChatHistoryStore.pruneAll()
+            chatController?.syncFromHistory()
             inactivePowerStates.remove(NSWorkspace.willSleepNotification)
         case NSWorkspace.screensDidWakeNotification:
             inactivePowerStates.remove(NSWorkspace.screensDidSleepNotification)

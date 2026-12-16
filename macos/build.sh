@@ -31,7 +31,7 @@ fi
 sources=(
     "$src/AppEdition.swift" "$src/Activity.swift" "$src/AnimationPolicy.swift" "$src/ReviewBridge.swift"
     "$src/NativeApprovalBridge.swift" "$src/AntigravityApprovalBridge.swift" "$src/PermissionHookBridge.swift" "$src/PlanningRules.swift" "$src/TaskProgress.swift" "$src/ActivityPanel.swift" "$src/Glass.swift"
-    "$src/SpriteColor.swift" "$src/Sprites.swift" "$src/DeepSeek.swift" "$src/Quota.swift" "$src/Chat.swift" "$src/LocalAI.swift" "$src/LocalPanel.swift"
+    "$src/SpriteColor.swift" "$src/Sprites.swift" "$src/DeepSeek.swift" "$src/Quota.swift" "$src/ChatCore.swift" "$src/Chat.swift" "$src/LocalAI.swift" "$src/LocalPanel.swift"
     "$src/Music.swift" "$src/MusicLyrics.swift" "$src/MusicRail.swift" "$src/MusicQueue.swift" "$src/Placement.swift" "$src/PetGaze.swift" "$src/PetGreetings.swift" "$src/OnboardingGuide.swift" "$src/DemoMode.swift" "$src/PetView.swift" "$src/main.swift"
     "$src/GitHubRelease.swift" "$src/GitHubUpdater.swift" "$src/TaskCompletion.swift" "$src/QuotaNotices.swift"
     "$src/NoticeSounds.swift" "$src/FileShelf.swift" "$src/ShelfConversion.swift" "$src/TaskFileResults.swift"

@@ -586,8 +586,8 @@ final class DeepSeekChatStream: NSObject, URLSessionDataDelegate, PetChatTranspo
         if let failed { result = .failure(failed) }
         else if !(200..<300).contains(httpStatus), httpStatus != 0 { result = .failure(.http(httpStatus)) }
         else if error != nil { result = .failure(.interrupted) }
-        else if text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty { result = .failure(sawDone ? .malformed : .interrupted) }
-        else { result = .success(text) }
+        else if ChatCompletionPolicy.remoteCompleted(sawDone: sawDone, text: text) { result = .success(text) }
+        else { result = .failure(sawDone ? .malformed : .interrupted) }
         self.task=nil;self.session=nil;session.finishTasksAndInvalidate()
         DispatchQueue.main.async { [weak self] in self?.onComplete?(result) }
     }
@@ -699,7 +699,7 @@ final class CodexChatStream: PetChatTransport {
                 try? FileManager.default.removeItem(at: outFile)
                 let streamed = self.lock.withLock { self.accumulated }.trimmingCharacters(in: .whitespacesAndNewlines)
                 let finalText = !fileText.isEmpty ? fileText : streamed
-                if !finalText.isEmpty {
+                if ChatCompletionPolicy.codexExitedSuccessfully(status: p.terminationStatus, text: finalText) {
                     self.finishOnce(.success(finalText))
                 } else if p.terminationStatus == 0 {
                     self.finishOnce(.failure(.malformed))
@@ -711,12 +711,7 @@ final class CodexChatStream: PetChatTransport {
 
         let watchdog = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            let streamed = self.lock.withLock { self.accumulated }.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !streamed.isEmpty {
-                self.finishOnce(.success(streamed), terminateProcess: true)
-            } else {
-                self.finishOnce(.failure(.interrupted), terminateProcess: true)
-            }
+            self.finishOnce(.failure(.interrupted), terminateProcess: true)
         }
         timeoutWork = watchdog
         DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: watchdog)
@@ -768,6 +763,8 @@ final class CodexChatStream: PetChatTransport {
                 return accumulated
             }
             DispatchQueue.main.async { [weak self] in self?.onPartial?(snap) }
+        } else if type == "turn.failed" {
+            finishOnce(.failure(.interrupted), terminateProcess: true)
         } else if type == "turn.completed" {
             // Complete immediately on turn.completed instead of waiting for background MCP teardown.
             let finalText = lock.withLock { accumulated }.trimmingCharacters(in: .whitespacesAndNewlines)

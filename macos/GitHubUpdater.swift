@@ -148,7 +148,9 @@ final class GitHubUpdater {
     }
 
     func check(manual: Bool = false) {
-        if case .downloaded = state { if manual { activate() }; return }
+        if case .downloaded(let url) = state, offer?.hasDownloadedPackage(at: url) != true {
+            state = offer.map { .available($0.version) } ?? .hidden
+        }
         guard !checking else { return }
         if case .downloading = state { return }
         if !manual {
@@ -169,9 +171,23 @@ final class GitHubUpdater {
                 guard let self, self.generation == token else { return }
                 let next = try DownloadRelease.select(bytes, installed: self.installed)
                 UserDefaults.standard.set(next == nil ? nil : bytes, forKey: self.lastOfferKey)
+                // Keep the Finder shortcut only for the exact same verified release.
+                // A newer/changed release must become a fresh download offer.
+                let alreadyDownloaded: Bool
+                if case .downloaded(let url) = self.state, let next,
+                   next == self.offer, next.hasDownloadedPackage(at: url) {
+                    alreadyDownloaded = true
+                } else {
+                    alreadyDownloaded = false
+                }
                 self.offer = next
-                self.state = next.map { .available($0.version) } ?? .hidden
-                if manual { self.checked?(next.map { "可下载新版 \($0.version)" } ?? "当前已是最新发布版本") }
+                if !alreadyDownloaded {
+                    self.state = next.map { .available($0.version) } ?? .hidden
+                }
+                if manual {
+                    self.checked?(alreadyDownloaded ? "新版已下载，可点击下载图标在访达中显示" :
+                        next.map { "可下载新版 \($0.version)" } ?? "当前已是最新发布版本")
+                }
             } catch {
                 guard let self, self.generation == token else { return }
                 if manual { self.checked?("暂未获取到可用版本，请稍后重试") }
@@ -181,8 +197,11 @@ final class GitHubUpdater {
 
     func activate() {
         if case .downloaded(let url) = state {
-            NSWorkspace.shared.activateFileViewerSelecting([url])
-            return
+            if offer?.hasDownloadedPackage(at: url) == true {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+                return
+            }
+            state = offer.map { .available($0.version) } ?? .hidden
         }
         guard state.acceptsClick, let offer else { return }
         #if PERCH_SPARKLE

@@ -13,3 +13,6 @@ swiftc -module-cache-path "$cache" "$mac/Placement.swift" "$tests/head-placement
 "$work/placement"
 swiftc -module-cache-path "$cache" "$mac/ReviewBridge.swift" "$tests/review-cases/main.swift" -o "$work/reviews"
 "$work/reviews"
+
+swiftc -module-cache-path "$cache" "$mac/ChatCore.swift" "$tests/chat-cases/main.swift" -o "$work/chat"
+"$work/chat"
