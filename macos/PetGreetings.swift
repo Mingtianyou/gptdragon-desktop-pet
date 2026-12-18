@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 
 enum PetGreetingScene: String, CaseIterable {
     case morning        // 06:00 - 09:59
@@ -369,9 +370,10 @@ struct PetGreetingTheme {
         let theme = forCharacter(characterID, displayName: "")
         let cg: CGImage?
         if let asset = theme.avatarAsset,
-           let url = Bundle.main.url(forResource: "000", withExtension: "png", subdirectory: "Actions/\(asset)"),
-           let image = NSImage(contentsOf: url) {
-            cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+           let url = Bundle.main.actionStripURL(asset, index: 0),
+           let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+           let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+            cg = decoded
         } else {
             cg = packIdleImage
         }

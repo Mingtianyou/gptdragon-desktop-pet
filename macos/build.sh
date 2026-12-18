@@ -106,7 +106,11 @@ if [[ "$public" == 1 ]]; then
             [[ -d "$action" && ! -L "$action" ]] || exit 1
             destination="$bundle/Resources/Actions/${action##*/}"
             mkdir "$destination"
-            for frame in "$action/"*.png; do
+            shopt -s nullglob
+            frames=("$action/"*.heic "$action/"*.png)
+            shopt -u nullglob
+            (( ${#frames[@]} > 0 )) || exit 1
+            for frame in "${frames[@]}"; do
                 [[ -f "$frame" && ! -L "$frame" ]] || exit 1
                 cp "$frame" "$destination/"
             done
@@ -121,6 +125,14 @@ if [[ "$public" == 1 ]]; then
         fi
         cp -R "$assets/Actions" "$bundle/Resources/Actions"
         if [[ "$assets" == "$src" ]]; then check_animation_assets "$bundle/Resources/Actions"; fi
+    fi
+    if [[ "${PERCH_COMPRESS_HEIC:-0}" == "1" || "${PERCH_COMPRESS_HEIC:-0}" == "auto" ]]; then
+        swiftc -O -module-cache-path "$module_cache" "$src/compress-actions-heic.swift" -o "$staging/compress-actions-heic"
+        if [[ "${PERCH_COMPRESS_HEIC}" == "auto" ]]; then
+            "$staging/compress-actions-heic" "$bundle/Resources/Actions" "${PERCH_HEIC_QUALITY:-88}" --allow-fallback
+        else
+            "$staging/compress-actions-heic" "$bundle/Resources/Actions" "${PERCH_HEIC_QUALITY:-88}"
+        fi
     fi
     cp "$src/GPT娘_闲聊人设.md" "$bundle/Resources/Persona.md"
     cp "$src/AppIcon.icns" "$bundle/Resources/AppIcon.icns"

@@ -832,8 +832,8 @@ private final class OnboardingStageView: NSView {
     }
 
     private static func loadCharacterFrame(_ action: String) -> CGImage? {
-        guard let dir = Bundle.main.resourceURL?.appendingPathComponent("Actions/\(action)", isDirectory: true),
-              let source = CGImageSourceCreateWithURL(dir.appendingPathComponent("000.png") as CFURL, nil),
+        guard let url = Bundle.main.actionStripURL(action, index: 0),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let strip = CGImageSourceCreateImageAtIndex(source, 0, nil) else { return nil }
         let frameW = min(384, strip.width)
         let frameH = min(416, strip.height)

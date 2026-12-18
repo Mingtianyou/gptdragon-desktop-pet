@@ -198,8 +198,7 @@ final class PetView:NSView {
     private var pendingGazeCrossfade = false
     private lazy var gazeAssets: Set<String> = Set(["dragon-gaze", "jiyingying-gaze"].filter { name in
         (0..<PetGazePlayback.atlasStripCount).allSatisfy { strip in
-            Bundle.main.url(forResource: String(format: "%03d", strip), withExtension: "png",
-                            subdirectory: "Actions/" + name) != nil
+            Bundle.main.actionStripURL(name, index: strip) != nil
         }
     })
     var tracking:NSTrackingArea?
@@ -389,7 +388,7 @@ final class PetView:NSView {
         if shelfAction == nil, approaching || delivered {
             guard character.pack == nil else { return }
             let action = ShelfReceivePlayback(jiyingying: character == .jiyingying)
-            guard Bundle.main.url(forResource: "000", withExtension: "png", subdirectory: "Actions/" + action.asset) != nil
+            guard Bundle.main.actionStripURL(action.asset, index: 0) != nil
             else { return }
             stopClickAction()
             shelfAction = action

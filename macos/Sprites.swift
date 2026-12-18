@@ -17,6 +17,15 @@ private let videoFrameRepairs: [String: [Int: Int]] = [
     "tail": [10:9, 60:61, 110:111]
 ]
 
+extension Bundle {
+    func actionStripURL(_ name: String, index: Int) -> URL? {
+        let file = String(format: "%03d", index)
+        let subdir = "Actions/\(name)"
+        return url(forResource: file, withExtension: "heic", subdirectory: subdir)
+            ?? url(forResource: file, withExtension: "png", subdirectory: subdir)
+    }
+}
+
 func stableVideoFrame(_ name: String, frame: Int) -> Int {
     videoFrameRepairs[name]?[frame] ?? frame
 }
@@ -94,7 +103,7 @@ extension SpriteRows {
         let generation = Self.actionLock.withLock { Self.cacheGeneration }
         guard prefetchGeneration == nil || prefetchGeneration == generation else { return nil }
         if let cached = Self.actionCache.object(forKey: key) { return cached }
-        guard let url = Bundle.main.url(forResource: String(format: "%03d", index), withExtension: "png", subdirectory: "Actions/\(name)"),
+        guard let url = Bundle.main.actionStripURL(name, index: index),
               let source = CGImageSourceCreateWithURL(url as CFURL, nil),
               let decoded = CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCacheImmediately: !halfStride] as CFDictionary) else { return nil }
         let image = halfStride ? (packHalfStride(decoded, name: name, index: index) ?? decoded) : decoded

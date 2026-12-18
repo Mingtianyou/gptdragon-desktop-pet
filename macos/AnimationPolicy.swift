@@ -158,8 +158,7 @@ enum PetClickMotion: String, CaseIterable {
             : [.dragonWingPop, .dragonTailTap, .dragonStomp, .dragonGreeting]
         func complete(_ name: String, frameCount: Int) -> Bool {
             (0..<(frameCount + 3) / 4).allSatisfy { strip in
-                bundle.url(forResource: String(format: "%03d", strip), withExtension: "png",
-                           subdirectory: "Actions/\(name)") != nil
+                bundle.actionStripURL(name, index: strip) != nil
             }
         }
         guard complete(bounceAsset(jiyingying: jiyingying), frameCount: bounceFrames) else { return [] }
@@ -233,8 +232,7 @@ func chooseAnimation(dragging: Bool, pendingReview: Bool, preview: Int?, working
 
 func hasCompleteAnimation(_ name: String, frames: Int) -> Bool {
     (0..<((frames + 3) / 4)).allSatisfy { index in
-        Bundle.main.url(forResource: String(format: "%03d", index), withExtension: "png",
-                        subdirectory: "Actions/" + name) != nil
+        Bundle.main.actionStripURL(name, index: index) != nil
     }
 }
 
