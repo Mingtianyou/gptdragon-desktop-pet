@@ -75,6 +75,11 @@ struct DownloadRelease: Equatable {
         return candidates.max { ReleaseVersion($0.version)! < ReleaseVersion($1.version)! }
     }
 
+    func hasDownloadedPackage(at url: URL) -> Bool {
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]) else { return false }
+        return values.isRegularFile == true && values.isSymbolicLink != true && values.fileSize.map(Int64.init) == size
+    }
+
     func verify(_ url: URL) throws {
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
         guard values.isRegularFile == true, values.isSymbolicLink != true, values.fileSize.map(Int64.init) == size else {
